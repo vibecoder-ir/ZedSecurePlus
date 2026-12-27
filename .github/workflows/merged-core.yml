@@ -196,13 +196,13 @@ jobs:
     steps:
       - name: Signing secret must exist (fail fast, never regenerate)
         env:
-          CLEAN_KEYSTORE_B64: ${{ secrets.CLEAN_KEYSTORE_B64 }}
+          
           CLEAN_KEYSTORE_PASSWORD: ${{ secrets.CLEAN_KEYSTORE_PASSWORD }}
           CLEAN_KEY_ALIAS: ${{ secrets.CLEAN_KEY_ALIAS }}
           CLEAN_KEY_PASSWORD: ${{ secrets.CLEAN_KEY_PASSWORD }}
         run: |
           missing=""
-          [ -n "$CLEAN_KEYSTORE_B64" ] || missing="$missing CLEAN_KEYSTORE_B64"
+          
           [ -n "$CLEAN_KEYSTORE_PASSWORD" ] || missing="$missing CLEAN_KEYSTORE_PASSWORD"
           [ -n "$CLEAN_KEY_ALIAS" ] || missing="$missing CLEAN_KEY_ALIAS"
           [ -n "$CLEAN_KEY_PASSWORD" ] || missing="$missing CLEAN_KEY_PASSWORD"
@@ -244,16 +244,16 @@ jobs:
 
       - name: Signing key from secret (same key every run)
         env:
-          CLEAN_KEYSTORE_B64: ${{ secrets.CLEAN_KEYSTORE_B64 }}
+          
           CLEAN_KEYSTORE_PASSWORD: ${{ secrets.CLEAN_KEYSTORE_PASSWORD }}
           CLEAN_KEY_ALIAS: ${{ secrets.CLEAN_KEY_ALIAS }}
           CLEAN_KEY_PASSWORD: ${{ secrets.CLEAN_KEY_PASSWORD }}
         run: |
-          umask 077
-          printf '%s' "$CLEAN_KEYSTORE_B64" | base64 -d > clean.keystore
-          test -s clean.keystore
-          printf 'storeFile=clean.keystore\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
-            "$CLEAN_KEYSTORE_PASSWORD" "$CLEAN_KEY_ALIAS" "$CLEAN_KEY_PASSWORD" > keystore.properties
+          
+          pip install -q cryptography
+          python3 make_keystore.py
+          printf 'storeFile=clean.keystore\nstorePassword=%s\nkeyAlias=clean\nkeyPassword=%s\n' "$CLEAN_KEYSTORE_PASSWORD" "$CLEAN_KEYSTORE_PASSWORD" > keystore.properties
+            
 
       - name: Bump versionCode (epoch minutes, always upgrades)
         run: |
