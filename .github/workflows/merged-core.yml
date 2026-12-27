@@ -1,0 +1,286 @@
+name: merged-core
+
+# Builds zedcore.aar with the MERGED xray core (Cluvex fork + patterniha:
+# finalmask merge, sockopt fallback/dialMode, fromMitM, h2c+one; local commit
+# cd862d78 on branch merged-core) instead of the pinned CluvexStudio/Xray-core,
+# then builds the arm64 APK on top of it.
+#
+# Sources travel as tarballs on Muse storage (URLs below). They EXPIRE
+# 2026-12-29 ~15:43 UTC -- after that, re-upload and update the URLs+sha256.
+#   xray-core-merged-cd862d78.tgz   complete vendor/xray-core replacement
+#   androidlibxraylite-merged.tgz   vendor/AndroidLibXrayLite WITHOUT
+#                                   assets/*.dat (geoip/geosite); it is
+#                                   extracted OVER the fetched copy so the
+#                                   .dat files from fetch.sh survive.
+# AndroidLibXrayLite edits vs pinned 6e77621 (merged core has no features/):
+#   libv2ray_conns.go: instance.Dispatcher.(*dispatcher.DefaultDispatcher)
+#   libv2ray_main.go:  app/stats, stats field *corestats.Instance,
+#                      x.stats = instance.Stats
+#   libv2ray_utils.go: app/stats (corestats.Counter unchanged)
+#
+# SIGNING: the clean-v1 key was generated inside that CI run and is gone
+# (no artifact/cache upload; runner discarded). Its cert SHA-256 is
+# 50:94:86:22:...:BF:E3:44:63, which does NOT match the local
+# clean.keystore (53:DB:E5:7E:...:9A:03:8B:25). So the first APK from this
+# workflow needs ONE uninstall of clean-v1; after that the key below is
+# permanent. Set these repo secrets ONCE (Settings > Secrets > Actions),
+# from the local keystore that must become the permanent key:
+#   CLEAN_KEYSTORE_B64       base64 -w0 clean.keystore
+#   CLEAN_KEYSTORE_PASSWORD  store password
+#   CLEAN_KEY_ALIAS          key alias (clean)
+#   CLEAN_KEY_PASSWORD       key password
+# The apk job FAILS if any is missing. Never generate a fresh keystore in
+# CI again. Any future clean-release revision must use the same secrets
+# and the same versionCode scheme (epoch minutes) or installs will break.
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/merged-core.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: merged-core
+  cancel-in-progress: false
+
+env:
+  XRAY_TARBALL_URL: "https://muse.ai/files/1454805057726653/1629874006867776/yunh3h2zmrng9rvr04pbb0ms/xray-core-merged-cd862d78.tgz"
+  XRAY_TARBALL_SHA256: "547cc87963edbfff1286b8220c28e9191791ca9d316432c26c4f415644ef931b"
+  LIB_TARBALL_URL: "https://muse.ai/files/1454805057726653/1186735683720599/ddwm3qy58x8qrxlx1icrat6l/androidlibxraylite-merged.tgz"
+  LIB_TARBALL_SHA256: "3cdd6ffda4946d6f4225aa6b14082672f33405d57f10c2cb939adc963270f5d6"
+
+jobs:
+  aar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Make room
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/node_modules /opt/ghc \
+                      /usr/local/share/boost /usr/share/swift /usr/local/share/powershell \
+                      "$AGENT_TOOLSDIRECTORY/CodeQL" "$AGENT_TOOLSDIRECTORY/PyPy" \
+                      "$AGENT_TOOLSDIRECTORY/Ruby" /usr/local/.ghcup \
+                      /opt/microsoft /opt/az /opt/google /usr/local/share/chromium /usr/lib/firefox \
+                      /usr/lib/google-cloud-sdk /usr/local/julia* /usr/share/miniconda \
+                      "$ANDROID_HOME/emulator" "$ANDROID_HOME/system-images" || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h / | tail -1
+
+      - uses: actions/checkout@v7
+
+      - name: Fresh ZedSecure-Cores at its pins
+        run: |
+          git clone --depth 1 https://github.com/CluvexStudio/ZedSecure-Cores.git cores
+          cd cores && ./scripts/fetch.sh
+
+      - name: Replace xray-core and AndroidLibXrayLite with merged sources
+        run: |
+          set -e
+          curl -fsSL "$XRAY_TARBALL_URL" -o /tmp/xray-core-merged.tgz
+          curl -fsSL "$LIB_TARBALL_URL" -o /tmp/androidlibxraylite-merged.tgz
+          echo "$XRAY_TARBALL_SHA256  /tmp/xray-core-merged.tgz" | sha256sum -c -
+          echo "$LIB_TARBALL_SHA256  /tmp/androidlibxraylite-merged.tgz" | sha256sum -c -
+          rm -rf cores/vendor/xray-core
+          tar xzf /tmp/xray-core-merged.tgz -C cores/vendor
+          # Overlay, do NOT rm first: the tarball has no assets/*.dat.
+          tar xzf /tmp/androidlibxraylite-merged.tgz -C cores/vendor
+          test -s cores/vendor/AndroidLibXrayLite/assets/geoip.dat
+          test -s cores/vendor/AndroidLibXrayLite/assets/geosite.dat
+          test -d cores/vendor/xray-core/app/stats
+          test ! -d cores/vendor/xray-core/features
+          if grep -rn "xtls/xray-core/features/" cores/vendor/AndroidLibXrayLite/*.go; then
+            echo "::error::AndroidLibXrayLite still imports features/ (merged core has none)"
+            exit 1
+          fi
+          grep -rn "instance.Dispatcher\|instance.Stats" cores/vendor/AndroidLibXrayLite/*.go
+
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "21" }
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: cores/vendor/AndroidLibXrayLite/go.sum
+
+      - name: Merged xray-core compiles on its own
+        env:
+          GOTOOLCHAIN: go1.27.5
+        run: |
+          cd cores/vendor/xray-core
+          go mod tidy
+          go build ./...
+
+      - name: Sync AndroidLibXrayLite deps with merged core bumps
+        # Merged core bumps miekg/dns, x/crypto, x/net, x/sys, grpc, x/term,
+        # x/text, genproto/rpc and adds pion/turn + yaml.v2 direct. Do NOT
+        # `go mod tidy` this module: it prunes the gomobile bind roots
+        # (sing-box, psiphon, masterdns, zeddns) -- see its go.mod comment.
+        env:
+          GOTOOLCHAIN: go1.27.5
+        run: |
+          cd cores/vendor/AndroidLibXrayLite
+          go get github.com/miekg/dns@v1.1.74 \
+                 golang.org/x/crypto@v0.61.0 \
+                 golang.org/x/net@v0.65.0 \
+                 golang.org/x/sys@v0.51.0 \
+                 golang.org/x/term@v0.49.0 \
+                 golang.org/x/text@v0.45.0 \
+                 google.golang.org/grpc@v1.86.0 \
+                 google.golang.org/genproto/googleapis/rpc@v0.0.0-20260921155816-b14227669459 \
+                 github.com/pion/turn/v4@v4.1.4 \
+                 gopkg.in/yaml.v2@v2.4.0 \
+            || echo "::warning::go get sync failed; gomobile step runs with -mod=mod as fallback"
+
+      - name: Install an NDK that can link cronet
+        run: |
+          set -e
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358"
+          newest=$(ls -1 "$ANDROID_HOME/ndk" | sort -V | tail -1)
+          case "$newest" in
+            2[0-7].*) echo "::error::still on NDK $newest; its linker cannot read the cronet archive"; exit 1 ;;
+          esac
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$newest" >> "$GITHUB_ENV"
+          for old in $(ls -1 "$ANDROID_HOME/ndk" | grep -v "^$newest$"); do
+            sudo rm -rf "$ANDROID_HOME/ndk/$old"
+          done
+          echo "building with NDK $newest"
+          df -h / | tail -1
+
+      - name: gomobile
+        env:
+          GOTOOLCHAIN: go1.27.5
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+
+      - name: Build zedcore.aar (arm64 only)
+        env:
+          TARGETS: android/arm64
+          ZEDCORE_TMPDIR: ${{ runner.temp }}/zedcore
+          # Let gomobile's go commands add any go.sum entries the merged
+          # core needs instead of dying in readonly mode.
+          GOFLAGS: -mod=mod
+        run: |
+          mkdir -p "$ZEDCORE_TMPDIR"
+          cd cores && ./scripts/build-zedcore.sh
+          unzip -l out/zedcore.aar | grep -q "jni/arm64-v8a/libgojni.so" \
+            || { echo "::error::zedcore.aar has no arm64-v8a libgojni.so"; exit 1; }
+          mkdir -p ../dist && cp out/zedcore.aar ../dist/
+          cd ../dist && sha256sum zedcore.aar > SHA256SUMS && cat SHA256SUMS && ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zedcore-merged-arm64
+          path: dist/zedcore.aar
+          if-no-files-found: error
+
+      - name: Publish zedcore.aar to merged-core-v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create merged-core-v1 dist/zedcore.aar dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ZedSecurePlus merged core" \
+            --notes "zedcore.aar (arm64) built with merged xray core cd862d78 (Cluvex + patterniha: merge/fallback/dialMode/fromMitM/h2c+one)." \
+          || gh release upload merged-core-v1 dist/zedcore.aar dist/SHA256SUMS \
+               --repo "$GITHUB_REPOSITORY" --clobber
+
+  apk:
+    needs: aar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Signing secret must exist (fail fast, never regenerate)
+        env:
+          CLEAN_KEYSTORE_B64: ${{ secrets.CLEAN_KEYSTORE_B64 }}
+          CLEAN_KEYSTORE_PASSWORD: ${{ secrets.CLEAN_KEYSTORE_PASSWORD }}
+          CLEAN_KEY_ALIAS: ${{ secrets.CLEAN_KEY_ALIAS }}
+          CLEAN_KEY_PASSWORD: ${{ secrets.CLEAN_KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$CLEAN_KEYSTORE_B64" ] || missing="$missing CLEAN_KEYSTORE_B64"
+          [ -n "$CLEAN_KEYSTORE_PASSWORD" ] || missing="$missing CLEAN_KEYSTORE_PASSWORD"
+          [ -n "$CLEAN_KEY_ALIAS" ] || missing="$missing CLEAN_KEY_ALIAS"
+          [ -n "$CLEAN_KEY_PASSWORD" ] || missing="$missing CLEAN_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing signing secrets:$missing -- set them once from the permanent local clean.keystore (base64 -w0 clean.keystore). Refusing to generate a fresh key: it would break upgrades again."
+            exit 1
+          fi
+          echo "signing secrets present"
+
+      - uses: actions/checkout@v4
+
+      - name: Apply PattNG patch
+        # NOTE: plus-patch.tgz URL expires 2026-12-29 (same Muse storage).
+        run: |
+          curl -fsSL "https://muse.ai/files/1454805057726653/1896416901398141/5k1t950er6t3uwhcycomfuu8/plus-patch-v2.tgz" -o /tmp/plus-patch.tgz
+          tar xzf /tmp/plus-patch.tgz -C /tmp
+          git apply /tmp/plus.patch
+          cp -r /tmp/app/src/main/java/dev/cluvex/zedsecure/core/dialer app/src/main/java/dev/cluvex/zedsecure/core/
+          git status --short
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Fetch cores, then swap in the merged zedcore.aar
+        run: bash tools/get-cores.sh android
+      - uses: actions/download-artifact@v4
+        with:
+          name: zedcore-merged-arm64
+          path: /tmp/merged-aar
+      - name: Install merged aar over the pinned one
+        run: |
+          set -e
+          ls -l app/libs/zedcore.aar /tmp/merged-aar/zedcore.aar
+          cp /tmp/merged-aar/zedcore.aar app/libs/zedcore.aar
+          unzip -l app/libs/zedcore.aar | grep "jni/arm64-v8a/libgojni.so"
+
+      - name: Signing key from secret (same key every run)
+        env:
+          CLEAN_KEYSTORE_B64: ${{ secrets.CLEAN_KEYSTORE_B64 }}
+          CLEAN_KEYSTORE_PASSWORD: ${{ secrets.CLEAN_KEYSTORE_PASSWORD }}
+          CLEAN_KEY_ALIAS: ${{ secrets.CLEAN_KEY_ALIAS }}
+          CLEAN_KEY_PASSWORD: ${{ secrets.CLEAN_KEY_PASSWORD }}
+        run: |
+          umask 077
+          printf '%s' "$CLEAN_KEYSTORE_B64" | base64 -d > clean.keystore
+          test -s clean.keystore
+          printf 'storeFile=clean.keystore\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
+            "$CLEAN_KEYSTORE_PASSWORD" "$CLEAN_KEY_ALIAS" "$CLEAN_KEY_PASSWORD" > keystore.properties
+
+      - name: Bump versionCode (epoch minutes, always upgrades)
+        run: |
+          VC=$(( $(date -u +%s) / 60 ))
+          sed -i "s/^zedsecure.versionCode=.*/zedsecure.versionCode=$VC/" gradle.properties
+          grep -E "^zedsecure.version" gradle.properties
+
+      - name: Build release
+        run: ./gradlew --no-configuration-cache :app:assembleRelease
+
+      - name: Forget the key
+        if: always()
+        run: shred -u clean.keystore keystore.properties 2>/dev/null || rm -f clean.keystore keystore.properties
+
+      - name: Verify and publish APK to merged-core-v1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          APK=app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          test -f "$APK"
+          unzip -l "$APK" | grep lib/arm64-v8a/libaether.so
+          unzip -l "$APK" | grep lib/arm64-v8a/libgojni.so
+          cp "$APK" ZedSecurePlus-merged-arm64.apk
+          sha256sum ZedSecurePlus-merged-arm64.apk
+          gh release upload merged-core-v1 ZedSecurePlus-merged-arm64.apk \
+            --repo "$GITHUB_REPOSITORY" --clobber \
+          || gh release create merged-core-v1 ZedSecurePlus-merged-arm64.apk \
+               --repo "$GITHUB_REPOSITORY" --title "ZedSecurePlus merged core" \
+               --notes "arm64 APK with merged xray core. One uninstall of clean-v1 needed (its CI key is lost); this signature is permanent from here."
