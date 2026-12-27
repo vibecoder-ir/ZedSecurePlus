@@ -1,0 +1,44 @@
+name: clean-release
+on:
+  workflow_dispatch:
+  push:
+    paths: [".github/workflows/clean-release.yml"]
+permissions:
+  contents: write
+concurrency: clean-release
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply PattNG patch
+        run: |
+          curl -fsSL "https://muse.ai/files/1454805057726653/1503948925207561/jkexv5mopqqstsj0yz084odf/plus-patch.tgz" -o /tmp/plus-patch.tgz
+          tar xzf /tmp/plus-patch.tgz -C /tmp
+          git apply /tmp/plus.patch
+          cp -r /tmp/app/src/main/java/dev/cluvex/zedsecure/core/dialer app/src/main/java/dev/cluvex/zedsecure/core/
+          git status --short
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Fetch cores
+        run: bash tools/get-cores.sh android
+      - name: Signing key
+        run: |
+          keytool -genkeypair -v -keystore clean.keystore -alias clean -keyalg RSA -keysize 2048 -validity 10000 -storepass cleanpass -keypass cleanpass -dname "CN=ZedSecurePlus Clean"
+          printf 'storeFile=../clean.keystore\nstorePassword=cleanpass\nkeyAlias=clean\nkeyPassword=cleanpass\n' > keystore.properties
+      - name: Build release
+        run: ./gradlew --no-configuration-cache :app:assembleRelease
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          test -f "$APK"
+          unzip -l "$APK" | grep lib/arm64-v8a/libaether.so
+          cp "$APK" ZedSecurePlus-clean-arm64.apk
+          sha256sum ZedSecurePlus-clean-arm64.apk
+          gh release create clean-v1 ZedSecurePlus-clean-arm64.apk --title "ZedSecurePlus clean" --notes "Clean release: PattNG settings, Browser Dialer, plain-text backup import" || gh release upload clean-v1 ZedSecurePlus-clean-arm64.apk --clobber
