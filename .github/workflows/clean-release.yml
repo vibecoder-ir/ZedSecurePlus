@@ -29,7 +29,7 @@ jobs:
       - name: Signing key
         run: |
           keytool -genkeypair -v -keystore clean.keystore -alias clean -keyalg RSA -keysize 2048 -validity 10000 -storepass cleanpass -keypass cleanpass -dname "CN=ZedSecurePlus Clean"
-          printf 'storeFile=../clean.keystore\nstorePassword=cleanpass\nkeyAlias=clean\nkeyPassword=cleanpass\n' > keystore.properties
+          printf 'storeFile=clean.keystore\nstorePassword=cleanpass\nkeyAlias=clean\nkeyPassword=cleanpass\n' > keystore.properties
       - name: Build release
         run: ./gradlew --no-configuration-cache :app:assembleRelease
       - name: Verify and publish
