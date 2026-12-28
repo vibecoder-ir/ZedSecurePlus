@@ -267,8 +267,13 @@ jobs:
       - name: Forget the key
         if: always()
         run: shred -u clean.keystore keystore.properties 2>/dev/null || rm -f clean.keystore keystore.properties
-
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zedsecureplus-apk
+          path: app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          
       - name: Verify and publish APK to merged-core-v1
+        timeout-minutes: 10        
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
