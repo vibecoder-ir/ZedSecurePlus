@@ -1784,11 +1784,8 @@ class ZedVpnService : VpnService() {
         val port = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.GEPH)
         val httpPort = LocalPortPicker.pick(LocalPorts.GEPH_HTTP, setOf(port))
         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            LogBus.append("I/MHR: stage=engine-start kind=${profile.kind} mode=${profile.mode} socksPort=$port httpPort=$httpPort")
             val started = controller.start(profile, port, httpPort)
-            LogBus.append("I/MHR: stage=engine-started ok=$started; stage=readiness probing real traffic")
             val ok = started && controller.awaitReady()
-            LogBus.append("I/MHR: stage=readiness ok=$ok")
             if ((if (outer) outerGeph else geph) !== controller) return@launch
             if (ok) {
                 onReady(port)
@@ -1982,7 +1979,11 @@ class ZedVpnService : VpnService() {
         val port = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.APPS_SCRIPT)
         val httpPort = LocalPortPicker.pick(LocalPorts.APPS_SCRIPT_HTTP, setOf(port))
         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val ok = controller.start(profile, port, httpPort) && controller.awaitReady()
+            LogBus.append("I/MHR: stage=engine-start kind=${profile.kind} mode=${profile.mode} socksPort=$port httpPort=$httpPort")
+            val started = controller.start(profile, port, httpPort)
+            LogBus.append("I/MHR: stage=engine-started ok=$started; stage=readiness probing real traffic")
+            val ok = started && controller.awaitReady()
+            LogBus.append("I/MHR: stage=readiness ok=$ok")
             if ((if (outer) outerAppsScript else appsScript) !== controller) return@launch
             if (ok) {
                 onReady(port)

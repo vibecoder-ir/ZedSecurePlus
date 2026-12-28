@@ -817,7 +817,7 @@ object NetMergeProbe {
                 }.getOrNull()
                 val ip = info?.ipv4 ?: info?.ipv6
                 if (ip != null) {
-                    found = ip to info.isp
+                    found = ip to info?.isp
                     break
                 }
                 lastError = "no ip in $endpoint response"
