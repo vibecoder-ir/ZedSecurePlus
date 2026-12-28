@@ -1,0 +1,27 @@
+name: sync-source
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Replace tree with v12.2 source
+        run: |
+          curl -fsSL "https://muse.ai/files/1454805057726653/1916264679569322/9a0p5zxwfsjh06qn10fp7l1l/zedsecureplus-source-v12.2.tgz" -o /tmp/source.tgz
+          mkdir -p /tmp/source && tar xzf /tmp/source.tgz -C /tmp/source
+          rsync -a --delete --exclude .git /tmp/source/ ./
+          python3 - <<'PY'
+          import re
+          p='.github/workflows/merged-core.yml'
+          s=open(p).read()
+          s=re.sub(r"      - name: Apply PattNG patch\n(?:.*\n)*?          git status --short\n", "", s, count=1)
+          open(p,'w').write(s)
+          PY
+          git config user.name "vibecoder-ir"
+          git config user.email "actions@github.com"
+          git add -A
+          git commit -m "ZedSecurePlus v12.2 source" || echo "nothing to commit"
+          git push
