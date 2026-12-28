@@ -414,6 +414,8 @@
     <string name="per_app_mode_include">Only selected apps</string>
     <string name="per_app_mode_exclude">All except selected</string>
     <string name="per_app_search">Search apps</string>
+    <string name="per_app_apps_failed">Could not load the app list.</string>
+    <string name="per_app_apps_retry">Retry</string>
     <string name="per_app_show_system">Show system apps</string>
     <string name="per_app_lazy_lanes">Start lane engines on demand</string>
     <string name="per_app_lazy_lanes_hint">Heavy per-app engines (MASQUE, Firefox, Lantern…) start when their app is first used and stop after about 3 minutes idle, instead of all starting at connect time. Until an engine is up its app waits — traffic never falls back to the main config. Granting usage access lets the engine start as soon as the app opens; without it, the first connection triggers the start. Link lanes are unaffected. Reconnect to apply.</string>

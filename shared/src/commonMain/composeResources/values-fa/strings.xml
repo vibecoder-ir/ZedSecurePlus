@@ -367,6 +367,8 @@
     <string name="per_app_mode_include">فقط برنامه‌های انتخاب‌شده</string>
     <string name="per_app_mode_exclude">همه به‌جز انتخاب‌شده‌ها</string>
     <string name="per_app_search">جست‌وجوی برنامه‌ها</string>
+    <string name="per_app_apps_failed">لیست برنامه‌ها بارگذاری نشد.</string>
+    <string name="per_app_apps_retry">تلاش دوباره</string>
     <string name="per_app_show_system">نمایش برنامه‌های سیستمی</string>
     <string name="per_app_lazy_lanes">شروع موتورهای اختصاصی هنگام نیاز</string>
     <string name="per_app_lazy_lanes_hint">موتورهای سنگین هر اپ (MASQUE، Firefox، Lantern…) وقتی اپشان اولین بار استفاده شود شروع می‌شوند و بعد از حدود ۳ دقیقه بی‌کاری متوقف می‌شوند، به‌جای اینکه همه هنگام اتصال شروع شوند. تا وقتی موتور بالا نیامده اپش صبر می‌کند؛ ترافیک هیچ‌وقت به کانفیگ اصلی برنمی‌گردد. با دادن دسترسی «دسترسی به استفاده» موتور به‌محض باز شدن اپ شروع می‌شود؛ بدون آن، اولین اتصال شروعش می‌کند. لینک‌های معمولی تحت تأثیر نیستند. برای اعمال، دوباره وصل شو.</string>

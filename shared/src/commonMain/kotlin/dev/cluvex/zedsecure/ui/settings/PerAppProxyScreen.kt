@@ -63,6 +63,9 @@ import dev.cluvex.zedsecure.ui.platform.LocalPlatform
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import dev.cluvex.zedsecure.core.LogBus
+import dev.cluvex.zedsecure.platform.currentTimeMillis
 
 @Composable
 fun PerAppProxyScreen(
@@ -115,9 +118,28 @@ fun PerAppProxyScreen(
 
     val scope = rememberCoroutineScope()
 
-    val apps by produceState<List<InstalledApp>?>(initialValue = null) {
-        value = withContext(Dispatchers.IO) { platform.installedApps() }
+    // Never an eternal spinner: a slow/failed PackageManager read
+    // lands in an error state with retry (v13 A54: list never came).
+    var appsReload by remember { mutableStateOf(0) }
+    var appsState by remember { mutableStateOf<AppsLoadState>(AppsLoadState.Loading) }
+    LaunchedEffect(appsReload) {
+        appsState = AppsLoadState.Loading
+        val startedAt = currentTimeMillis()
+        val loaded = withTimeoutOrNull(APPS_LOAD_TIMEOUT_MS) {
+            withContext(Dispatchers.IO) {
+                runCatching { platform.installedApps() }.getOrNull()
+            }
+        }
+        val elapsedMs = currentTimeMillis() - startedAt
+        if (loaded.isNullOrEmpty()) {
+            LogBus.append("W/PerApp: apps=0 in ${elapsedMs}ms (timeout or empty)")
+            appsState = AppsLoadState.Failed
+        } else {
+            LogBus.append("I/PerApp: apps=${loaded.size} in ${elapsedMs}ms")
+            appsState = AppsLoadState.Ready(loaded)
+        }
     }
+    val apps = (appsState as? AppsLoadState.Ready)?.apps
 
     val mode = when {
         !settings.perAppProxyEnabled -> PerAppMode.Off
@@ -258,9 +280,24 @@ fun PerAppProxyScreen(
 
         Spacer(Modifier.height(8.dp))
 
-        if (apps == null) {
+        if (appsState is AppsLoadState.Loading) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                 ContainedLoadingIndicator()
+            }
+        } else if (appsState is AppsLoadState.Failed) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    stringResource(Res.string.per_app_apps_failed),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                AssistChip(
+                    onClick = { appsReload++ },
+                    label = { Text(stringResource(Res.string.per_app_apps_retry)) },
+                )
             }
         } else {
             LazyColumn(
@@ -443,6 +480,14 @@ fun PerAppProxyScreen(
 }
 
 internal enum class PerAppMode { Off, Include, Exclude }
+
+private sealed interface AppsLoadState {
+    data object Loading : AppsLoadState
+    data object Failed : AppsLoadState
+    data class Ready(val apps: List<InstalledApp>) : AppsLoadState
+}
+
+private const val APPS_LOAD_TIMEOUT_MS = 15_000L
 
 /** One assignable (or visibly disabled-with-reason) per-app target. */
 data class PerAppTarget(

@@ -254,7 +254,16 @@ object SingBoxConfigs {
         }
     }
 
-    fun guardForDevice(json: String): String {
+    /**
+     * [hijackDns] false is for the per-app front ONLY: app DNS must
+     * stay an ordinary per-package flow into its lane/default Xray
+     * inbound (where port 53 is hijacked into that config's own
+     * dns-module). Hijacking in the front resolved every app through
+     * the front's family DoH detouring via the default lane, which
+     * died EOF on a Serverless main (v13 A54 log) and mismatched
+     * lane DNS. A sing-box main keeps hijack + family resolver.
+     */
+    fun guardForDevice(json: String, hijackDns: Boolean = true): String {
         val root = SingBoxJson.parse(json) as? JsonObject ?: return json
         val route = root["route"] as? JsonObject
         val rules = (route?.get("rules") as? JsonArray).orEmpty()
@@ -279,7 +288,7 @@ object SingBoxConfigs {
         // Adult block is applied here too, so a config that reaches the
         // engine without prepareForDevice is still forced. Idempotent:
         // an already-forced config encodes back unchanged.
-        val forced = applyAdultBlock(JsonObject(root + changes))
+        val forced = applyAdultBlock(JsonObject(root + changes), hijackDns = hijackDns)
         return if (forced == root) json else SingBoxJson.encode(forced)
     }
 
@@ -300,10 +309,15 @@ object SingBoxConfigs {
      * replaced by Cloudflare for Families DoH, and every
      * domain_resolver reference repointed at it. Idempotent.
      */
-    fun applyAdultBlock(root: JsonObject): JsonObject {
+    fun applyAdultBlock(root: JsonObject, hijackDns: Boolean = true): JsonObject {
         val route = root["route"] as? JsonObject
         val rules = (route?.get("rules") as? JsonArray).orEmpty()
             .filterNot { it == adultRule() }
+            .filterNot {
+                // Front (hijackDns=false): no hijack-dns may survive,
+                // or app DNS never reaches its lane (see guardForDevice).
+                !hijackDns && (it as? JsonObject)?.string("action") == "hijack-dns"
+            }
         fun isPrelude(rule: JsonElement): Boolean {
             val o = rule as? JsonObject ?: return false
             if (o.string("action") == "sniff" || o.string("action") == "hijack-dns") return true
@@ -316,7 +330,7 @@ object SingBoxConfigs {
         if (prelude.none { (it as? JsonObject)?.string("action") == "sniff" }) {
             prelude += buildJsonObject { put("action", "sniff") }
         }
-        if (prelude.none { (it as? JsonObject)?.string("action") == "hijack-dns" }) {
+        if (hijackDns && prelude.none { (it as? JsonObject)?.string("action") == "hijack-dns" }) {
             prelude += buildJsonObject {
                 put("protocol", "dns")
                 put("action", "hijack-dns")

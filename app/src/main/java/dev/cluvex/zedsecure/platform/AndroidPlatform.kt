@@ -233,7 +233,27 @@ class AndroidPlatform(
 
     override fun lanIpv4Addresses(): List<String> = LanAddresses.ipv4()
 
+    // PackageManager enumeration is slow on a full phone and the
+    // per-app screen used to sit on its spinner re-running it on
+    // every visit. Cache the first non-empty result for the life of
+    // this platform instance; a failed/empty read is not cached, so
+    // the screen's retry can succeed.
+    @Volatile
+    private var installedAppsCache: List<InstalledApp>? = null
+
+    private val installedAppsLock = Any()
+
     override fun installedApps(): List<InstalledApp> {
+        installedAppsCache?.let { return it }
+        synchronized(installedAppsLock) {
+            installedAppsCache?.let { return it }
+            val apps = loadInstalledApps()
+            if (apps.isNotEmpty()) installedAppsCache = apps
+            return apps
+        }
+    }
+
+    private fun loadInstalledApps(): List<InstalledApp> {
         val pm = context.packageManager
         val packages = runCatching {
             pm.getInstalledPackages(0)

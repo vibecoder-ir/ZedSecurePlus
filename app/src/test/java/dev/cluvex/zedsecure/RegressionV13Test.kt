@@ -15,12 +15,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * v13: Serverless main DNS transport. Family DoH must ride the
- * config's masked freedom (finalmask hides the SNI), never a plain
- * direct freedom whose visible SNI/IP DPI kills in Iran. Adult
- * block and family resolver stay absolute; only the transport of
- * the DoH dial changes. LogBus must keep App/start lines under a
- * core debug flood.
+ * v13 LogBus flood protection. (The v13 Serverless family-DoH
+ * transport theory was disproven on the A54 — EOF either way — and
+ * superseded by v14: Serverless keeps its own DNS upstream-exact.
+ * See RegressionV14Test.)
  */
 class RegressionV13Test {
 
@@ -38,6 +36,8 @@ class RegressionV13Test {
 
     @Test
     fun serverlessFamilyDohRidesMaskedFreedom() {
+        // Superseded by v14 (see RegressionV14Test): no family DoH
+        // is injected into Serverless at all, masked or plain.
         val raw = """
         {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
          "outbounds":[
@@ -45,27 +45,21 @@ class RegressionV13Test {
             "streamSettings":{"finalmask":{"tcp":[{"type":"fragment","settings":{"packets":"tlshello"}}]}}},
            {"tag":"direct","protocol":"freedom","settings":{"domainStrategy":"AsIs"}},
            {"tag":"block","protocol":"blackhole"}],
+         "dns":{"tag":"dns-module","servers":["https://dns.google/dns-query"]},
          "routing":{"rules":[{"type":"field","port":"443","outboundTag":"proxy"}]}}
         """.trimIndent()
-        val root = parse(XrayJsonBuilder.normalizeRawJson(raw))
-        // DNS module egress = masked proxy, not plain direct freedom.
-        assertEquals("proxy", dnsModuleRule(root)?.get("outboundTag")?.jsonPrimitive?.content)
-        val outboundTags = root["outbounds"]!!.jsonArray
-            .map { it.jsonObject["tag"]?.jsonPrimitive?.contentOrNull }
-        assertFalse("zed-family-dns-out" in outboundTags)
-        // Family resolver + adult block unchanged.
-        val dns = root["dns"]!!.jsonObject
-        assertTrue(
-            dns["servers"]!!.jsonArray.any {
-                it.jsonPrimitive.contentOrNull == AdultBlock.FAMILY_DOH
-            },
-        )
+        val out = XrayJsonBuilder.normalizeRawJson(raw)
+        val root = parse(out)
+        assertEquals(null, dnsModuleRule(root))
+        assertFalse(out.contains(AdultBlock.FAMILY_DOH))
+        assertFalse(out.contains("zed-family-dns-out"))
         val rules = root["routing"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
         assertEquals(AdultBlock.XRAY_BLOCK_TAG, rules[0]["outboundTag"]!!.jsonPrimitive.content)
     }
 
     @Test
     fun serverlessWithoutMaskKeepsPlainFamilyOutbound() {
+        // Superseded by v14: no plain family outbound either.
         val raw = """
         {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
          "outbounds":[
@@ -74,10 +68,11 @@ class RegressionV13Test {
          "routing":{"rules":[{"type":"field","port":"443","outboundTag":"proxy"}]}}
         """.trimIndent()
         val root = parse(XrayJsonBuilder.normalizeRawJson(raw))
-        assertEquals(
-            "zed-family-dns-out",
-            dnsModuleRule(root)?.get("outboundTag")?.jsonPrimitive?.content,
-        )
+        assertEquals(null, dnsModuleRule(root))
+        val outboundTags = root["outbounds"]!!.jsonArray
+            .map { it.jsonObject["tag"]?.jsonPrimitive?.contentOrNull }
+        assertFalse("zed-family-dns-out" in outboundTags)
+        assertTrue(outboundTags.isNotEmpty())
     }
 
     @Test

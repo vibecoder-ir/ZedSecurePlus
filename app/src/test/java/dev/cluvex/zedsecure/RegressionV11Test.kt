@@ -85,8 +85,9 @@ class RegressionV11Test {
         }
         assertTrue(ruleIdx("app-in-a", "out-profile_a") in 1 until rules.size)
         assertTrue(ruleIdx("app-in-b", "out-profile_b") in 1 until rules.size)
-        // Own DNS rule (string inboundTag form) preserved, not hijacked
-        // to family freedom; stale port dropped from family DoH entry.
+        // Own DNS rule (string inboundTag form) and own dns block
+        // preserved verbatim (v14: no family injection into
+        // Serverless — it killed DNS EOF on the A54).
         assertTrue(rules.any {
             it["outboundTag"]?.jsonPrimitive?.contentOrNull == "tls-repack-dns"
         })
@@ -95,7 +96,9 @@ class RegressionV11Test {
         })
         val dnsServers = root["dns"]!!.jsonObject["servers"]!!.jsonArray
             .map { it.jsonObject }
-        assertTrue(dnsServers.none { it.containsKey("port") })
+        assertEquals("https://dns.google/dns-query",
+            dnsServers[0]["address"]!!.jsonPrimitive.content)
+        assertEquals(53, dnsServers[0]["port"]!!.jsonPrimitive.content.toInt())
         // Port-53 hijack scoped to app inbounds, never dns-module.
         val hijack = rules.first {
             it["port"]?.jsonPrimitive?.contentOrNull == "53" &&

@@ -1674,12 +1674,18 @@ object XrayJsonBuilder {
             ?: if (rawOutbounds.any { tagOf(it) == TAG_DNS_OUT }) "zed-adult-dns-out" else TAG_DNS_OUT
         val dnsTag = ((root["dns"] as? JsonObject)?.get("tag") as? JsonPrimitive)?.content
             ?.takeIf { it.isNotBlank() } ?: TAG_DNS_MODULE
-        // A raw config that already routes its own DNS module
-        // (Serverless routed DNS / repack) keeps that rule: prepending
-        // dns-module -> proxy overrode it and, with the proxy being a
-        // masked freedom, family DoH died EOF (v9 regression). The
-        // server address is still forced to family DoH (hostname +
-        // dns.hosts pin to 1.1.1.3/1.0.0.3; the cert has no IP SANs).
+        // v14 (proven on the A54, v13 log): a Serverless config keeps
+        // its OWN dns block and its OWN DNS routing exactly as
+        // upstream. Forcing family DoH into it and prepending a
+        // dns-module -> masked-freedom rule killed every DNS dial
+        // (EOF on family.cloudflare-dns.com, rcode 2) while the same
+        // config connected in the original app: the config's own
+        // resolver/repack chain is part of how Serverless works, not
+        // a setting to override. The adult geosite rule still goes
+        // first and port 53 from app inbounds is still hijacked into
+        // the config's own dns-module; lanes and the domain kill
+        // switch merge as before. Non-serverless raw configs keep
+        // the family-DoH forcing below, unchanged.
         val ownDnsRule = ((root["routing"] as? JsonObject)?.get("rules") as? JsonArray)
             ?.any { element ->
                 val rule = element as? JsonObject ?: return@any false
@@ -1690,43 +1696,16 @@ object XrayJsonBuilder {
                 }
             } == true
         val serverless = runCatching { CustomConfig.isServerless(rawJson) }.getOrDefault(false)
-        // Serverless without its own DNS rule: family DoH must ride
-        // the config's masked freedom (finalmask fragment/noise hides
-        // the family.cloudflare-dns.com SNI from DPI), exactly like
-        // every other TLS flow in the config and like upstream, where
-        // the config's own DNS servers egressed via that outbound.
-        // v12 detoured it via a dedicated PLAIN freedom instead: the
-        // SNI and the 1.1.1.3 destination were fully visible direct,
-        // DPI killed the DoH dial, the DNS module never answered and
-        // Serverless looked connected-but-dead (v12 phone log: no
-        // DNS answers on the Serverless main). Only a serverless
-        // config with NO masked egress falls back to the plain
-        // AsIs freedom (never resolves through the module it serves).
-        fun maskedTcp(o: JsonObject): Boolean =
-            (((o["streamSettings"] as? JsonObject)?.get("finalmask") as? JsonObject)
-                ?.get("tcp") as? JsonArray)?.isNotEmpty() == true
-        val maskedEgressTag = if (serverless) {
-            val direct = rawOutbounds.filter { protocolOf(it) in DIRECT_PROTOCOLS }
-            val routed = (root["routing"] as? JsonObject)?.let(::tlsRouteTag)
-                ?.let { routeTag -> direct.firstOrNull { tagOf(it) == routeTag && maskedTcp(it) } }
-            (routed ?: direct.firstOrNull { maskedTcp(it) })?.let(::tagOf)
-        } else null
-        val familyDnsOutTag = if (serverless && !ownDnsRule && maskedEgressTag == null) {
-            if (rawOutbounds.any { tagOf(it) == "zed-family-dns-out" }) "zed-family-dns-out-2"
-            else "zed-family-dns-out"
-        } else null
-        // Masked egress wins even over the config's own DNS rule: that
-        // rule was written for the config's original resolver, and if
-        // it points at a plain direct freedom the forced family DoH
-        // dies visible-SNI exactly as in v12. The prepended
-        // dns-module rule sits ahead of the config's own rules.
-        val dnsProxyTag = maskedEgressTag
-            ?: (if (ownDnsRule) null else familyDnsOutTag)
-            ?: rawOutbounds.firstOrNull {
-                tagOf(it) == "proxy" && protocolOf(it) !in DEAD_END_PROTOCOLS
-            }?.let(::tagOf) ?: rawOutbounds.firstOrNull {
-                protocolOf(it) !in DEAD_END_PROTOCOLS && tagOf(it) != AdultBlock.XRAY_BLOCK_TAG
-            }?.let(::tagOf)
+        val maskedEgressTag: String? = null
+        val familyDnsOutTag: String? = null
+        // Serverless: never prepend a dns-module rule (own rule, or
+        // the config's own rules deciding the module's egress, stay
+        // exactly upstream). Other raw configs: as before.
+        val dnsProxyTag = if (serverless) null else rawOutbounds.firstOrNull {
+            tagOf(it) == "proxy" && protocolOf(it) !in DEAD_END_PROTOCOLS
+        }?.let(::tagOf) ?: rawOutbounds.firstOrNull {
+            protocolOf(it) !in DEAD_END_PROTOCOLS && tagOf(it) != AdultBlock.XRAY_BLOCK_TAG
+        }?.let(::tagOf)
         val adultGeosite = geoAssetsAvailable && options.geoCodes?.hasSite("category-porn") == true
         val baseRouting = (root["routing"] as? JsonObject)?.let {
             if (geoAssetsAvailable) it else stripGeoFromRouting(it)
@@ -1852,7 +1831,12 @@ object XrayJsonBuilder {
                     }
 
                     "routing" -> put("routing", forcedRouting)
-                    "dns" -> if (!forSpeedtest) put("dns", forceFamilyDns(v as? JsonObject, dnsTag, options))
+                    "dns" -> if (!forSpeedtest) {
+                        // Serverless keeps its own dns verbatim (v14);
+                        // other raw configs get family DoH forced.
+                        if (serverless) put("dns", v)
+                        else put("dns", forceFamilyDns(v as? JsonObject, dnsTag, options))
+                    }
                     "fakedns" -> if (!forSpeedtest) put(k, v)
                     "policy" -> if (!forSpeedtest) put("policy", withStatsPolicy(v as? JsonObject))
                     "stats" -> Unit
@@ -1880,7 +1864,13 @@ object XrayJsonBuilder {
                 putJsonArray("inbounds") {}
             }
             if (root["routing"] == null) put("routing", forcedRouting)
-            if (!forSpeedtest && root["dns"] == null) put("dns", forceFamilyDns(null, dnsTag, options))
+            if (!forSpeedtest && root["dns"] == null) {
+                // No dns block: Serverless gets only the module tag
+                // the port-53 hijack needs (no injected resolver);
+                // other raw configs get the family resolver.
+                if (serverless) putJsonObject("dns") { put("tag", dnsTag) }
+                else put("dns", forceFamilyDns(null, dnsTag, options))
+            }
             if (root["outbounds"] == null) putJsonArray("outbounds") {
                 add(buildJsonObject {
                     put("tag", AdultBlock.XRAY_BLOCK_TAG)

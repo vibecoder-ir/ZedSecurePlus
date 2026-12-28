@@ -78,13 +78,15 @@ class SingBoxEngine(
 
     val isRunning: Boolean get() = active.get()
 
-    fun start(configJson: String) {
+    /** [hijackDns] false only for the per-app front (see
+     *  SingBoxConfigs.guardForDevice); sing-box mains keep true. */
+    fun start(configJson: String, hijackDns: Boolean = true) {
         setUp(service)
         val commandServer = CommandServer(serverHandler, platform)
         server = commandServer
         try {
             commandServer.start()
-            commandServer.startOrReloadService(SingBoxConfigs.guardForDevice(configJson), OverrideOptions())
+            commandServer.startOrReloadService(SingBoxConfigs.guardForDevice(configJson, hijackDns = hijackDns), OverrideOptions())
         } catch (e: Exception) {
             stop()
             throw e

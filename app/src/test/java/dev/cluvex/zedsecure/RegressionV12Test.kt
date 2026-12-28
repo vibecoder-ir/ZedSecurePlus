@@ -90,6 +90,9 @@ class RegressionV12Test {
 
     @Test
     fun serverlessRawDnsHostnamePinAndAsIsFamilyOutbound() {
+        // Superseded by v14: Serverless keeps its own DNS exactly
+        // upstream; with no dns block only the module tag is added,
+        // no family resolver is injected (that killed DNS EOF).
         val raw = """
         {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
          "outbounds":[
@@ -98,14 +101,12 @@ class RegressionV12Test {
          "routing":{"rules":[{"type":"field","port":"443","outboundTag":"proxy"}]}}
         """.trimIndent()
         val out = XrayJsonBuilder.normalizeRawJson(raw)
-        assertFalse(out.contains("https://1.1.1.3/dns-query"))
+        assertFalse(out.contains(AdultBlock.FAMILY_DOH))
         val root = parse(out)
         val dns = root["dns"]!!.jsonObject
-        assertEquals(
-            listOf("1.1.1.3", "1.0.0.3"),
-            dns["hosts"]!!.jsonObject[AdultBlock.FAMILY_DOH_HOST]!!.jsonArray
-                .map { it.jsonPrimitive.content },
-        )
+        assertEquals("dns-module", dns["tag"]!!.jsonPrimitive.content)
+        assertFalse(dns.containsKey("servers"))
+        assertFalse(dns.containsKey("hosts"))
     }
 
     // ---- 2. Engine main + lanes --------------------------------

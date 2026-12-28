@@ -38,6 +38,7 @@ class RegressionV10Test {
                 ipv6 = false,
                 auth = LocalProxyAuth.Credentials("u1", "p1"),
             ),
+            hijackDns = false,
         )
         val root = parse(json)
         val dns = root["dns"]!!.jsonObject
@@ -75,8 +76,10 @@ class RegressionV10Test {
             it["ip_version"]?.jsonPrimitive?.contentOrNull == "6" &&
                 it["action"]?.jsonPrimitive?.contentOrNull == "reject"
         }
-        assertTrue(sniff in 0 until hijack)
-        assertTrue(hijack < adult)
+        // v14: the front never hijacks DNS; app DNS flows per
+        // package into its lane/default Xray inbound.
+        assertEquals(-1, hijack)
+        assertTrue(sniff in 0 until adult)
         assertTrue(adult < lane)
         assertTrue(lane < v6Reject)
         // Lane outbound carries the session credential.
@@ -93,6 +96,7 @@ class RegressionV10Test {
                 ipv6 = true,
                 auth = null,
             ),
+            hijackDns = false,
         )
         val root = parse(json)
         val dns = root["dns"]!!.jsonObject
@@ -140,7 +144,7 @@ class RegressionV10Test {
     }
 
     @Test
-    fun serverlessRawKeepsOwnDnsRuleAndFamilyHostnamePin() {
+    fun serverlessRawKeepsOwnDnsRuleAndFamilyHostnamePin() { // v14: own dns verbatim, no family
         val raw = """
         {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
          "outbounds":[
@@ -172,19 +176,21 @@ class RegressionV10Test {
         assertEquals(1, dnsRules.size)
         assertEquals("direct", dnsRules[0]["outboundTag"]!!.jsonPrimitive.content)
         val dns = root["dns"]!!.jsonObject
-        assertEquals("UseIPv4", dns["queryStrategy"]!!.jsonPrimitive.content)
+        // Own dns exactly upstream (v14), even with IPv6 off.
+        assertEquals("UseIP", dns["queryStrategy"]!!.jsonPrimitive.content)
         val servers = dns["servers"]!!.jsonArray
-        assertTrue(servers.all {
-            val address = when (it) {
-                is JsonPrimitive -> it.content
-                else -> it.jsonObject["address"]!!.jsonPrimitive.content
-            }
-            address == "fakedns" || address == AdultBlock.FAMILY_DOH
-        })
+        assertEquals(
+            "https://dns.google/dns-query",
+            servers[0].jsonObject["address"]!!.jsonPrimitive.content,
+        )
+        assertFalse(out.contains(AdultBlock.FAMILY_DOH))
     }
 
     @Test
     fun serverlessRawWithoutDnsRuleGetsFamilyFreedom() {
+        // Superseded by v14: no family freedom, no prepended
+        // dns-module rule; port 53 hijacks into the own dns-module
+        // and the config's own rules decide its egress.
         val raw = """
         {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
          "outbounds":[
@@ -195,15 +201,18 @@ class RegressionV10Test {
         val out = XrayJsonBuilder.normalizeRawJson(raw)
         val root = parse(out)
         val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject }
-        val family = outbounds.firstOrNull {
+        assertFalse(outbounds.any {
             it["tag"]?.jsonPrimitive?.contentOrNull == "zed-family-dns-out"
-        }
-        assertTrue(family != null)
-        assertEquals("freedom", family!!["protocol"]!!.jsonPrimitive.content)
+        })
         val rules = (root["routing"]!!.jsonObject["rules"] as JsonArray)
             .map { it.jsonObject }
+        assertFalse(rules.any {
+            (it["inboundTag"] as? JsonArray)
+                ?.any { t -> t.jsonPrimitive.content == "dns-module" } == true
+        })
         assertTrue(rules.any {
-            it["outboundTag"]?.jsonPrimitive?.contentOrNull == "zed-family-dns-out"
+            it["port"]?.jsonPrimitive?.contentOrNull == "53" &&
+                it["outboundTag"]?.jsonPrimitive?.contentOrNull == "dns-out"
         })
     }
 

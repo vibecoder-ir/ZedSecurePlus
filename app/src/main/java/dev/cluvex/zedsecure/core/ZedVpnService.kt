@@ -1285,7 +1285,7 @@ class ZedVpnService : VpnService() {
         )
         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
-                engine.start(frontJson)
+                engine.start(frontJson, hijackDns = false)
             } catch (e: Exception) {
                 Log.e(TAG, "per-app front failed", e)
                 VpnManager.onError(engineFailed(R.string.per_app_front_failed, e.message))
