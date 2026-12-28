@@ -11,7 +11,7 @@ jobs:
       - name: Replace tree with v13 source
         run: |
           curl -fsSL "https://muse.ai/files/1454805057726653/4657648771168307/pvpkqlnjfrpg8jg1wviwcwgl/zedsecureplus-source-v13.tgz" -o /tmp/source.tgz
-          mkdir -p /tmp/source && tar xzf /tmp/source.tgz -C /tmp/source
+          mkdir -p /tmp/source && tar xzf /tmp/source.tgz -C /tmp/source --strip-components=1
           cp -r .github/workflows /tmp/workflows-backup
           rsync -a --delete --exclude .git /tmp/source/ ./
           mkdir -p .github/workflows && cp /tmp/workflows-backup/*.yml .github/workflows/
