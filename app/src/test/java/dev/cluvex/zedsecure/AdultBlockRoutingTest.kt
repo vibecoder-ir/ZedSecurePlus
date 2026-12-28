@@ -50,7 +50,7 @@ class AdultBlockRoutingTest {
     }
 
     @Test
-    fun engineFrontAdultFirstFamilyDns() {
+    fun engineFrontAdultFirstCloudflareDns() {
         val out = XrayJsonBuilder.buildEngineFront(
             XrayJsonBuilder.EngineFront(port = 10900, udp = true),
         )
@@ -62,7 +62,7 @@ class AdultBlockRoutingTest {
         // No geo files in this build: geosite must not be emitted
         // (the core could not load it); keyword/regex still block.
         assertFalse(domains(first).any { it == AdultBlock.GEOSITE })
-        assertTrue(out.contains(AdultBlock.FAMILY_DOH))
+        assertTrue(out.contains(AdultBlock.CLOUDFLARE_DOH))
         assertFalse(out.contains("8.8.8.8"))
     }
 
@@ -78,7 +78,7 @@ class AdultBlockRoutingTest {
          "dns":{"tag":"dns-module","queryStrategy":"UseIP",
                 "servers":[{"address":"https://dns.google/dns-query","tag":"remote"}],
                 "hosts":{"example.com":"1.2.3.4","pornhub.example":"5.6.7.8",
-                         "family.cloudflare-dns.com":"9.9.9.9"}},
+                         "cloudflare-dns.com":"9.9.9.9"}},
          "routing":{"domainStrategy":"AsIs","rules":[
            {"type":"field","port":"443","outboundTag":"tcp-oob-try"}]}}
         """.trimIndent()
@@ -90,19 +90,21 @@ class AdultBlockRoutingTest {
             first["outboundTag"]!!.jsonPrimitive.content,
         )
         assertTrue(domains(first).any { it == "keyword:porn" })
-        // Serverless keeps its own resolver (no family DoH forced)…
+        // Serverless keeps its own resolver (no Cloudflare DoH forced)…
         val dns = root["dns"]!!.jsonObject
         assertTrue(dns.toString().contains("dns.google"))
-        assertFalse(dns.toString().contains(AdultBlock.FAMILY_DOH))
-        // …but adult / family-host pins are stripped, benign kept.
+        assertFalse(dns.toString().contains(AdultBlock.CLOUDFLARE_DOH))
+        // …but adult pins are stripped, benign kept. A
+        // cloudflare-dns.com pin stays: on Serverless it is the
+        // config's own resolver bootstrap (forced DoH is off).
         val hosts = dns["hosts"]!!.jsonObject
         assertTrue(hosts.containsKey("example.com"))
         assertFalse(hosts.containsKey("pornhub.example"))
-        assertFalse(hosts.containsKey(AdultBlock.FAMILY_DOH_HOST))
+        assertTrue(hosts.containsKey(AdultBlock.CLOUDFLARE_DOH_HOST))
     }
 
     @Test
-    fun singBoxMainAdultRuleFamilyDnsHostPinsStripped() {
+    fun singBoxMainAdultRuleCloudflareDnsHostPinsStripped() {
         val raw = """
         {"inbounds":[{"type":"tun","tag":"tun-in"}],
          "outbounds":[{"type":"direct","tag":"direct"}],
@@ -161,11 +163,11 @@ class AdultBlockRoutingTest {
         val mLane = mergedRules.indexOfFirst { it.containsKey("package_name") }
         assertTrue(mAdult >= 0 && mAdult < mKill && mKill < mLane)
 
-        // Blocklist-only (VPN off): adult reject + family DNS too.
+        // Blocklist-only (VPN off): adult reject + Cloudflare DNS too.
         val only = DomainKillSwitch.blocklistOnlyConfig(lists)
         assertTrue(only.contains("domain_keyword"))
         assertTrue(only.contains(AdultBlock.SINGBOX_DNS_TAG))
-        assertTrue(only.contains(AdultBlock.FAMILY_DOH_HOST))
+        assertTrue(only.contains(AdultBlock.CLOUDFLARE_DOH_HOST))
     }
 
     @Test

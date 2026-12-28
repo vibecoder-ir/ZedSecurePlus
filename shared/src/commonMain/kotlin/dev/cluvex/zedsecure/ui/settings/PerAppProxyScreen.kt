@@ -57,6 +57,7 @@ import dev.cluvex.zedsecure.shared.resources.*
 import dev.cluvex.zedsecure.domain.model.AppSettings
 import androidx.compose.runtime.collectAsState
 import dev.cluvex.zedsecure.core.PerAppLaneState
+import dev.cluvex.zedsecure.domain.config.LazyLanePolicy
 import dev.cluvex.zedsecure.ui.components.PickerField
 import dev.cluvex.zedsecure.ui.platform.InstalledApp
 import dev.cluvex.zedsecure.ui.platform.LocalPlatform
@@ -217,22 +218,99 @@ fun PerAppProxyScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    val laneStates by PerAppLaneState.states.collectAsState()
-                    laneStates.entries.sortedBy { it.key }.forEach { (profileId, state) ->
+                    val laneDetails by PerAppLaneState.details.collectAsState()
+                    val laneNoSessionMsg = stringResource(Res.string.per_app_lane_no_session)
+                    laneDetails.entries.sortedBy { it.key }.forEach { (profileId, detail) ->
+                        val state = detail.state
+                        // Stored names may carry the MAQUE typo; show MASQUE.
+                        val laneName = LazyLanePolicy.fixMasqueTypo(
+                            serverTargets.firstOrNull { it.id == profileId }?.name
+                                ?: profileId.take(8),
+                        )
                         Text(
                             stringResource(
                                 Res.string.per_app_lane_state,
-                                "${serverTargets.firstOrNull { it.id == profileId }?.name ?: profileId.take(8)} · ${state.name.lowercase()}",
+                                "$laneName · ${state.name.lowercase()}",
                             ),
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = if (state == LazyLanePolicy.LaneState.Failed) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
                         )
+                        // Why it is waiting/failed — never a bare
+                        // eternal "waiting" with no explanation.
+                        val reasonRes = when (detail.reason) {
+                            LazyLanePolicy.LaneReason.AppNotOpened ->
+                                Res.string.per_app_lane_reason_app_not_opened
+                            LazyLanePolicy.LaneReason.NoUsageAccess ->
+                                Res.string.per_app_lane_reason_no_usage
+                            LazyLanePolicy.LaneReason.Starting ->
+                                Res.string.per_app_lane_reason_starting
+                            LazyLanePolicy.LaneReason.StartFailed ->
+                                Res.string.per_app_lane_reason_failed
+                            LazyLanePolicy.LaneReason.StartTimeout ->
+                                Res.string.per_app_lane_reason_timeout
+                            LazyLanePolicy.LaneReason.IdleStopped ->
+                                Res.string.per_app_lane_reason_idle
+                            LazyLanePolicy.LaneReason.ManualStop ->
+                                Res.string.per_app_lane_reason_manual_stop
+                            LazyLanePolicy.LaneReason.Running ->
+                                Res.string.per_app_lane_reason_running
+                            LazyLanePolicy.LaneReason.Eager ->
+                                Res.string.per_app_lane_reason_eager
+                            LazyLanePolicy.LaneReason.None -> null
+                        }
+                        reasonRes?.let {
+                            Text(
+                                stringResource(it),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        // Controllable status: start/retry a waiting,
+                        // stopped or failed lane, stop a running one.
+                        val actionRes = when (state) {
+                            LazyLanePolicy.LaneState.Waiting,
+                            LazyLanePolicy.LaneState.Stopped ->
+                                Res.string.per_app_lane_start_now
+                            LazyLanePolicy.LaneState.Failed ->
+                                Res.string.per_app_lane_retry
+                            LazyLanePolicy.LaneState.Running ->
+                                Res.string.per_app_lane_stop
+                            LazyLanePolicy.LaneState.Starting,
+                            LazyLanePolicy.LaneState.Eager -> null
+                        }
+                        actionRes?.let { label ->
+                            AssistChip(
+                                onClick = {
+                                    val ok = PerAppLaneState.requestToggle(profileId)
+                                    LogBus.append(
+                                        "I/PerApp: manual lane toggle $laneName " +
+                                            "($state) applied=$ok",
+                                    )
+                                    if (!ok) platform.toast(laneNoSessionMsg)
+                                },
+                                label = { Text(stringResource(label)) },
+                            )
+                        }
                     }
                 }
                 Switch(
                     checked = settings.perAppLazyLaneEngines,
                     onCheckedChange = { next ->
+                        // Persist first, then apply live: OFF starts
+                        // every waiting engine now; ON resumes
+                        // on-demand/idle-stop. No live lazy session
+                        // (disconnected/eager) -> applies on reconnect,
+                        // said in the log instead of silently decorative.
                         onUpdate { it.copy(perAppLazyLaneEngines = next) }
+                        val applied = PerAppLaneState.requestLazyEnabled(next)
+                        LogBus.append(
+                            "I/PerApp: on-demand toggle -> $next " +
+                                "(persisted, appliedLive=$applied)",
+                        )
                     },
                 )
             }
@@ -387,7 +465,7 @@ fun PerAppProxyScreen(
                     val checked = app.packageName in settings.perAppPackages
                     var picking by remember(app.packageName) { mutableStateOf(false) }
                     val assignedId = settings.perAppAssignments[app.packageName]
-                    val assignedName = serverTargets.firstOrNull { it.id == assignedId }?.let { it.name + " (" + it.label + ")" }
+                    val assignedName = serverTargets.firstOrNull { it.id == assignedId }?.let { LazyLanePolicy.fixMasqueTypo(it.name) + " (" + it.label + ")" }
                     if (picking) {
                         var configQuery by remember(app.packageName) { mutableStateOf("") }
                         val shownTargets = remember(serverTargets, configQuery) {

@@ -4,6 +4,7 @@ import android.content.Context
 import dev.cluvex.zedsecure.core.AppLog as Log
 import dev.cluvex.zedsecure.domain.config.AppsScriptProfile
 import dev.cluvex.zedsecure.domain.config.LocalProxyAuth
+import dev.cluvex.zedsecure.domain.config.PersonalCaKind
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -53,7 +54,8 @@ import org.json.JSONObject
  *  - fetch (MasterHttpRelay / no exit): one HTTP request per call,
  *    {"k","m","u","h","b"(base64),"r":false,"gz":1} ->
  *    {"s","h","b"(base64)}. HTTPS is terminated locally with a leaf
- *    from the personal MITM CA (MitmCa), so the CA must be installed
+ *    from the personal MHR CA (mhr-ca.crt/mhr-ca.key, separate from
+ *    the MITM-DomainFronting mycert.* pair), so that CA must be installed
  *    as an Android user CA and only browsers/apps trusting user CAs
  *    work. Non-HTTP TCP and UDP cannot ride fetch mode.
  *
@@ -368,9 +370,9 @@ class AppsScriptController(
         }
         if (port == 853) {
             // Private DNS (DoT) cannot ride the fetch relay and must
-            // never be sent to family/853: refuse fast so Android
+            // never be sent as DoT/853: refuse fast so Android
             // falls back to plain DNS through the TUN dns-module.
-            mhr("warn", "stage=${if (clean.blockDoh) "block-doh" else "dns"} refusing DoT $host:853 (fetch relay is HTTP-only; use plain DNS, not family/853)")
+            mhr("warn", "stage=${if (clean.blockDoh) "block-doh" else "dns"} refusing DoT $host:853 (fetch relay is HTTP-only; use plain DNS, not DoT/853)")
             reply(false); return
         }
         val wantTunnel = if (clean.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY) {
@@ -406,9 +408,9 @@ class AppsScriptController(
         }
         reply(true)
         if (port == 443) {
-            val sslContext = MitmCa.serverContext(context, host)
+            val sslContext = MitmCa.serverContext(context, host, PersonalCaKind.MHR)
             if (sslContext == null) {
-                Log.e("MITM", "stage=ca FAILED target=$host reason=no-personal-ca hint=generate CA in MITM sheet, export zed-mitm-ca.crt, install as Android CA certificate")
+                Log.e("MITM", "stage=ca FAILED target=$host reason=no-personal-ca hint=generate the MHR CA in the MasterHttpRelay sheet, save mhr-ca.crt to Downloads, install as Android CA certificate")
                 return
             }
             val tls = sslContext.socketFactory.createSocket(client, host, port, true) as SSLSocket
@@ -416,7 +418,7 @@ class AppsScriptController(
             tls.soTimeout = HANDSHAKE_TIMEOUT_MS
             runCatching { tls.startHandshake() }
                 .onFailure {
-                    Log.e("MITM", "stage=tls-handshake FAILED target=$host reason=${it.message} hint=CA not trusted by this app/browser — install zed-mitm-ca.crt as Android CA certificate (Settings > Security > Install from device storage > CA certificate); apps with pinning will still fail")
+                    Log.e("MITM", "stage=tls-handshake FAILED target=$host reason=${it.message} hint=CA not trusted by this app/browser — install mhr-ca.crt (the MHR CA, not mycert.crt) as Android CA certificate (Settings > Security > Install from device storage > CA certificate); apps with pinning will still fail")
                     return
                 }
             tls.soTimeout = 0
@@ -757,7 +759,7 @@ class AppsScriptController(
     private fun roundTrip(payload: String, timeoutMs: Int): String {
         val clean = profile ?: throw IOException("relay stopped")
         val exec = URI(clean.execUrl)
-        Log.i("MHR", "stage=relay-post front=${clean.frontDomain} host=${exec.host} timeoutMs=$timeoutMs caFp=${MitmCa.state(context).fingerprintSha256.take(23)}")
+        Log.i("MHR", "stage=relay-post front=${clean.frontDomain} host=${exec.host} timeoutMs=$timeoutMs ca=mhr-ca.crt caFp=${MitmCa.state(context, PersonalCaKind.MHR).fingerprintSha256.take(23)}")
         val first = frontedRequest(
             method = "POST",
             pathAndQuery = exec.rawPath + (exec.rawQuery?.let { "?$it" } ?: ""),
@@ -1026,7 +1028,7 @@ class AppsScriptController(
         val STUN_PORTS = setOf(3478, 5349, 19302)
         val DOH_HOSTS = setOf(
             "cloudflare-dns.com", "dns.google", "dns.quad9.net", "doh.opendns.com",
-            "dns.adguard-dns.com", "mozilla.cloudflare-dns.com", "family.cloudflare-dns.com",
+            "dns.adguard-dns.com", "mozilla.cloudflare-dns.com",
         )
         val REQUEST_SKIP_HEADERS = setOf(
             "host", "connection", "proxy-connection", "proxy-authorization",

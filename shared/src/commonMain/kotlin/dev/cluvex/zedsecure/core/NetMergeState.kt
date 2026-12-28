@@ -29,6 +29,10 @@ object NetMergeState {
         val picks: Long = 0,
         val bytesUp: Long = 0,
         val bytesDown: Long = 0,
+        /** Measured share of session bytes (up+down across both
+         *  networks), percent; 0 until traffic actually moves.
+         *  Distinct from [sharePercent], the expected pick share. */
+        val measuredSharePercent: Int = 0,
         /** This network's own public IP/ISP, probed with a socket
          *  bound to the physical network, bypassing TUN/config —
          *  so Wi-Fi and mobile show their real identities even

@@ -291,35 +291,43 @@ class AndroidPlatform(
 
     override val geoAssets: GeoAssets get() = GeoAssetsRepository(context)
 
-    override fun mitmCaInfo(): dev.cluvex.zedsecure.ui.platform.MitmCaInfo {
-        val state = dev.cluvex.zedsecure.core.MitmCa.state(context)
+    override fun caInfo(
+        kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind,
+    ): dev.cluvex.zedsecure.ui.platform.MitmCaInfo {
+        val state = dev.cluvex.zedsecure.core.MitmCa.state(context, kind)
         return dev.cluvex.zedsecure.ui.platform.MitmCaInfo(
             supported = true,
             present = state.present,
             subject = state.subject,
             notAfterMs = state.notAfterMs,
             fingerprintSha256 = state.fingerprintSha256,
+            kind = kind,
+            installed = state.installed,
         )
     }
 
-    override fun generateMitmCa(force: Boolean): dev.cluvex.zedsecure.ui.platform.MitmCaInfo {
-        dev.cluvex.zedsecure.core.MitmCa.generate(context, force)
-        return mitmCaInfo()
+    override fun generateCa(
+        kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind,
+        force: Boolean,
+    ): dev.cluvex.zedsecure.ui.platform.MitmCaInfo {
+        dev.cluvex.zedsecure.core.MitmCa.generate(context, force, kind)
+        return caInfo(kind)
     }
 
-    override fun mitmCaCertPem(): ByteArray? =
-        dev.cluvex.zedsecure.core.MitmCa.load(context)?.certPem?.encodeToByteArray()
+    override fun caCertPem(kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind): ByteArray? =
+        dev.cluvex.zedsecure.core.MitmCa.load(context, kind)?.certPem?.encodeToByteArray()
 
-    override fun installMitmCertificate(): Boolean {
-        if (!mitmCaInfo().present) generateMitmCa(force = false)
-        val material = dev.cluvex.zedsecure.core.MitmCa.load(context) ?: return false
-        // One tap: Android credential installer with the CA cert.
+    override fun installCaCertificate(
+        kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind,
+    ): Boolean {
+        if (!caInfo(kind).present) generateCa(kind, force = false)
+        val material = dev.cluvex.zedsecure.core.MitmCa.load(context, kind) ?: return false
+        // One tap: Android credential installer (KeyChain
+        // ACTION_INSTALL) with this kind's DER cert + file name, so
+        // MITM installs mycert.crt and MHR installs mhr-ca.crt.
         val install = android.security.KeyChain.createInstallIntent().apply {
             putExtra(android.security.KeyChain.EXTRA_CERTIFICATE, material.cert.encoded)
-            putExtra(
-                android.security.KeyChain.EXTRA_NAME,
-                dev.cluvex.zedsecure.domain.config.MitmDomainFronting.CERT_FILE,
-            )
+            putExtra(android.security.KeyChain.EXTRA_NAME, kind.certFile)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         return runCatching { context.startActivity(install); true }.getOrElse {
@@ -333,8 +341,26 @@ class AndroidPlatform(
         }
     }
 
-    override fun importMitmCaFile(name: String, bytes: ByteArray): String? =
-        dev.cluvex.zedsecure.core.MitmCa.importFile(context, name, bytes)
+    override fun saveCaCertToDownloads(
+        kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind,
+    ): String? = dev.cluvex.zedsecure.core.MitmCa.saveCertToDownloads(context, kind)
+
+    override fun importCaFile(
+        kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind,
+        name: String,
+        bytes: ByteArray,
+    ): String? = dev.cluvex.zedsecure.core.MitmCa.importFile(context, name, bytes, kind)
+
+    override fun importMitmCaFile(name: String, bytes: ByteArray): String? {
+        // Assets-screen picks carry no kind: an mhr-ca.* file belongs
+        // to the MHR pair, everything else to the MITM pair.
+        val kind = if (name.lowercase().contains("mhr-ca")) {
+            dev.cluvex.zedsecure.domain.config.PersonalCaKind.MHR
+        } else {
+            dev.cluvex.zedsecure.domain.config.PersonalCaKind.MITM
+        }
+        return importCaFile(kind, name, bytes)
+    }
 
     override fun resolveIpv4(host: String): String? = runCatching {
         java.net.InetAddress.getAllByName(host)

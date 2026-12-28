@@ -259,9 +259,9 @@ object SingBoxConfigs {
      * stay an ordinary per-package flow into its lane/default Xray
      * inbound (where port 53 is hijacked into that config's own
      * dns-module). Hijacking in the front resolved every app through
-     * the front's family DoH detouring via the default lane, which
+     * the front's Cloudflare DoH detouring via the default lane, which
      * died EOF on a Serverless main (v13 A54 log) and mismatched
-     * lane DNS. A sing-box main keeps hijack + family resolver.
+     * lane DNS. A sing-box main keeps hijack + Cloudflare resolver.
      */
     fun guardForDevice(json: String, hijackDns: Boolean = true): String {
         val root = SingBoxJson.parse(json) as? JsonObject ?: return json
@@ -293,8 +293,9 @@ object SingBoxConfigs {
     }
 
     /** The always-on adult reject rule (see [AdultBlock]). No geosite
-     *  rule-set is fetched: keyword/regex/suffix + family DoH only, so
-     *  nothing here depends on a download succeeding. */
+     *  rule-set is fetched: keyword/regex/suffix routing only, so
+     *  nothing here depends on a download succeeding. DNS is normal
+     *  Cloudflare and never does the filtering. */
     fun adultRule(): JsonObject = buildJsonObject {
         putJsonArray("domain_keyword") { AdultBlock.KEYWORDS.forEach { add(it) } }
         putJsonArray("domain_regex") { add(AdultBlock.TOKEN_REGEX) }
@@ -305,8 +306,8 @@ object SingBoxConfigs {
     /**
      * Force the adult block into a sing-box config: adult reject rule
      * ahead of every user rule (after the package guard / sniff /
-     * hijack-dns prelude, which it needs to see domains), DNS servers
-     * replaced by Cloudflare for Families DoH, and every
+     * hijack-dns prelude, which it needs to see domains). DNS servers
+     * are replaced by normal Cloudflare DoH and every
      * domain_resolver reference repointed at it. Idempotent.
      */
     fun applyAdultBlock(root: JsonObject, hijackDns: Boolean = true): JsonObject {
@@ -340,7 +341,7 @@ object SingBoxConfigs {
             route?.let { putAll(it) }
             put("rules", JsonArray(prelude + adultRule() + rest))
             route?.get("default_domain_resolver")?.let {
-                put("default_domain_resolver", familyResolverRef(it))
+                put("default_domain_resolver", cloudflareResolverRef(it))
             }
         })
 
@@ -349,14 +350,14 @@ object SingBoxConfigs {
             ?.mapNotNull { it as? JsonObject }.orEmpty()
         val finalTag = dns?.string("final")
         // Keep the tunnel detour the config chose for DNS, if any: the
-        // family query then rides the proxy instead of leaking direct.
+        // DoH query then rides the proxy instead of leaking direct.
         val detour = (oldServers.firstOrNull { it.string("tag") == finalTag }
             ?: oldServers.firstOrNull { !it.string("detour").isNullOrBlank() })
             ?.string("detour")?.takeIf { it.isNotBlank() && it != "direct" && it != "block" }
         val fakeIpServers = oldServers.filter { it.string("type") == "fakeip" }
         // IPv6-off configs carry an ip_version=6 reject rule. App DNS
         // is hijacked into this resolver, so without suppression the
-        // family answer hands back real AAAA and browsers dial v6
+        // resolver answer hands back real AAAA and browsers dial v6
         // straight into that reject before any per-app lane (v9
         // regression). Answer AAAA/HTTPS/SVCB with empty NODATA so
         // apps use A immediately; HTTPS/SVCB carry ipv6hint.
@@ -368,14 +369,14 @@ object SingBoxConfigs {
         val newDns = JsonObject(buildMap<String, JsonElement> {
             dns?.let { putAll(it) }
             // A dns.hosts pin must not resolve an adult name around
-            // the family resolver (same strip as the Xray builders).
+            // the routing block (same strip as the Xray builders).
             (dns?.get("hosts") as? JsonObject)?.let { hosts ->
                 put(
                     "hosts",
                     JsonObject(
                         hosts.filterKeys {
                             !AdultBlock.matches(it) &&
-                                !it.equals(AdultBlock.FAMILY_DOH_HOST, ignoreCase = true)
+                                !it.equals(AdultBlock.CLOUDFLARE_DOH_HOST, ignoreCase = true)
                         },
                     ),
                 )
@@ -392,7 +393,7 @@ object SingBoxConfigs {
             } else {
                 remove("rules")
             }
-            put("servers", JsonArray(familyDnsServers(detour) + fakeIpServers))
+            put("servers", JsonArray(cloudflareDnsServers(detour) + fakeIpServers))
             put("final", JsonPrimitive(AdultBlock.SINGBOX_DNS_TAG))
         })
 
@@ -405,48 +406,45 @@ object SingBoxConfigs {
                     put(key, JsonArray(items.map { item ->
                         val o = item as? JsonObject ?: return@map item
                         val resolver = o["domain_resolver"] ?: return@map item
-                        JsonObject(o + ("domain_resolver" to familyResolverRef(resolver)))
+                        JsonObject(o + ("domain_resolver" to cloudflareResolverRef(resolver)))
                     }))
                 }
             }
             (root["ntp"] as? JsonObject)?.let { ntp ->
                 ntp["domain_resolver"]?.let {
-                    put("ntp", JsonObject(ntp + ("domain_resolver" to familyResolverRef(it))))
+                    put("ntp", JsonObject(ntp + ("domain_resolver" to cloudflareResolverRef(it))))
                 }
             }
         })
     }
 
-    /** Family DoH server + its bootstrap. The https server dials the
-     *  pinned family IP (no bootstrap lookup, no unfiltered resolver)
-     *  but presents tls.server_name = family.cloudflare-dns.com:
-     *  the endpoint cert has no IP SANs, so dialing 1.1.1.3 without
-     *  the server_name failed x509 validation on every query
-     *  (v11 log) and sing-box DNS was dead. The bootstrap is plain
-     *  DNS to 1.1.1.3 — itself the family filter — kept for any
+    /** Normal Cloudflare DoH server + its bootstrap. The https
+     *  server dials the pinned 1.1.1.1 (no bootstrap lookup) but
+     *  presents tls.server_name = cloudflare-dns.com for the cert.
+     *  The bootstrap is plain DNS to 1.1.1.1, kept for any
      *  domain_resolver reference that still names it. */
-    fun familyDnsServers(detour: String? = null): List<JsonObject> = listOf(
+    fun cloudflareDnsServers(detour: String? = null): List<JsonObject> = listOf(
         buildJsonObject {
             put("type", "https")
             put("tag", AdultBlock.SINGBOX_DNS_TAG)
-            put("server", AdultBlock.FAMILY_DNS_IPS.first())
+            put("server", AdultBlock.CLOUDFLARE_DNS_IPS.first())
             put("server_port", 443)
             put("path", "/dns-query")
             put("tls", buildJsonObject {
                 put("enabled", true)
-                put("server_name", AdultBlock.FAMILY_DOH_HOST)
+                put("server_name", AdultBlock.CLOUDFLARE_DOH_HOST)
             })
             if (!detour.isNullOrBlank()) put("detour", detour)
         },
         buildJsonObject {
             put("type", "udp")
             put("tag", AdultBlock.SINGBOX_DNS_BOOTSTRAP_TAG)
-            put("server", AdultBlock.FAMILY_DNS_IPS.first())
+            put("server", AdultBlock.CLOUDFLARE_DNS_IPS.first())
             if (!detour.isNullOrBlank()) put("detour", detour)
         },
     )
 
-    private fun familyResolverRef(ref: JsonElement): JsonElement = when (ref) {
+    private fun cloudflareResolverRef(ref: JsonElement): JsonElement = when (ref) {
         is JsonObject -> JsonObject(ref + ("server" to JsonPrimitive(AdultBlock.SINGBOX_DNS_TAG)))
         else -> JsonPrimitive(AdultBlock.SINGBOX_DNS_TAG)
     }

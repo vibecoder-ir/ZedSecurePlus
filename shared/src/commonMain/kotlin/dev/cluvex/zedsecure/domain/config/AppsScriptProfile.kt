@@ -195,20 +195,53 @@ data class AppsScriptProfile(
 /**
  * patterniha MITM-DomainFronting (GPL): a subscription of raw Xray
  * JSON profiles (fragA / fragB / oob) whose MITM inbound signs with
- * the user's own CA in zed-mitm-ca.crt / zed-mitm-ca.key (asset files next to
+ * the user's own CA in mycert.crt / mycert.key (asset files next to
  * the geo data). One-tap import is just this subscription; the CA is
  * generated in-app (Platform.generateMitmCa) and must also be
  * installed as an Android user CA for browsers to trust it.
  */
+/**
+ * The two personal CAs are deliberately separate pairs in separate
+ * storage dirs, so generating/replacing one never overwrites or
+ * invalidates the other:
+ *  - [MITM]: mycert.crt/mycert.key in filesDir/assets — the bare
+ *    names MITM-DomainFronting raw configs reference and the Xray
+ *    core resolves in its asset dir.
+ *  - [MHR]: mhr-ca.crt/mhr-ca.key in filesDir/mhr-ca — signs the
+ *    per-host leaves the Apps Script fetch relay (MasterHttpRelay /
+ *    Zyrln fetch) terminates TLS with. Never referenced by raw
+ *    configs, never in the asset dir.
+ * Each must be installed as its own Android user CA.
+ */
+enum class PersonalCaKind(
+    val certFile: String,
+    val keyFile: String,
+    /** Subdir of filesDir holding the pair. */
+    val dirName: String,
+    val subjectLabel: String,
+) {
+    MITM(MitmDomainFronting.CERT_FILE, MitmDomainFronting.KEY_FILE, "assets", "MITM"),
+    MHR(MasterHttpRelayCa.CERT_FILE, MasterHttpRelayCa.KEY_FILE, MasterHttpRelayCa.DIR, "MHR"),
+}
+
+/** MasterHttpRelay/fetch-relay CA file names (see [PersonalCaKind]). */
+object MasterHttpRelayCa {
+    const val CERT_FILE = "mhr-ca.crt"
+    const val KEY_FILE = "mhr-ca.key"
+    const val DIR = "mhr-ca"
+}
+
 object MitmDomainFronting {
     const val NAME = "MITM-DomainFronting"
     const val SUBSCRIPTION_URL =
         "https://raw.githubusercontent.com/patterniha/MITM-DomainFronting/main/Subscription/MITM-DomainFronting.json"
-    const val CERT_FILE = "zed-mitm-ca.crt"
-    const val KEY_FILE = "zed-mitm-ca.key"
-    // Legacy names patterniha MITM raw configs reference; MitmCa keeps
-    // copies under these names in the asset dir for compatibility,
-    // and migrates an existing old pair to the zed-mitm-ca names.
-    const val LEGACY_CERT_FILE = "mycert.crt"
-    const val LEGACY_KEY_FILE = "mycert.key"
+    const val CERT_FILE = "mycert.crt"
+    const val KEY_FILE = "mycert.key"
+    // Previous (v17-v19) names, migration source only: MitmCa copies
+    // an existing pair under these names to the canonical mycert.*
+    // names (same CA, installed trust keeps working), and raw-config
+    // certificateFile/keyFile values with these basenames are
+    // rewritten to mycert.*. Nothing new is written under them.
+    const val LEGACY_CERT_FILE = "zed-mitm-ca.crt"
+    const val LEGACY_KEY_FILE = "zed-mitm-ca.key"
 }

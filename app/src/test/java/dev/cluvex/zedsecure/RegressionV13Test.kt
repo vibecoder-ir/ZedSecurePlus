@@ -15,7 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * v13 LogBus flood protection. (The v13 Serverless family-DoH
+ * v13 LogBus flood protection. (The v13 Serverless forced-DoH
  * transport theory was disproven on the A54 — EOF either way — and
  * superseded by v14: Serverless keeps its own DNS upstream-exact.
  * See RegressionV14Test.)
@@ -35,8 +35,8 @@ class RegressionV13Test {
             }
 
     @Test
-    fun serverlessFamilyDohRidesMaskedFreedom() {
-        // Superseded by v14 (see RegressionV14Test): no family DoH
+    fun serverlessNoForcedDohInjected() {
+        // Superseded by v14 (see RegressionV14Test): no Cloudflare DoH
         // is injected into Serverless at all, masked or plain.
         val raw = """
         {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
@@ -51,15 +51,15 @@ class RegressionV13Test {
         val out = XrayJsonBuilder.normalizeRawJson(raw)
         val root = parse(out)
         assertEquals(null, dnsModuleRule(root))
-        assertFalse(out.contains(AdultBlock.FAMILY_DOH))
-        assertFalse(out.contains("zed-family-dns-out"))
+        assertFalse(out.contains(AdultBlock.CLOUDFLARE_DOH))
+        assertFalse(out.contains("zed-dns-out"))
         val rules = root["routing"]!!.jsonObject["rules"]!!.jsonArray.map { it.jsonObject }
         assertEquals(AdultBlock.XRAY_BLOCK_TAG, rules[0]["outboundTag"]!!.jsonPrimitive.content)
     }
 
     @Test
-    fun serverlessWithoutMaskKeepsPlainFamilyOutbound() {
-        // Superseded by v14: no plain family outbound either.
+    fun serverlessWithoutMaskNoForcedDnsOutbound() {
+        // Superseded by v14: no plain forced-DNS outbound either.
         val raw = """
         {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
          "outbounds":[
@@ -71,7 +71,7 @@ class RegressionV13Test {
         assertEquals(null, dnsModuleRule(root))
         val outboundTags = root["outbounds"]!!.jsonArray
             .map { it.jsonObject["tag"]?.jsonPrimitive?.contentOrNull }
-        assertFalse("zed-family-dns-out" in outboundTags)
+        assertFalse("zed-dns-out" in outboundTags)
         assertTrue(outboundTags.isNotEmpty())
     }
 

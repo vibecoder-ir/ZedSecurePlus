@@ -258,7 +258,7 @@ fun MainScaffold(
                 opened.isTor || opened.isSsh || opened.isDnsTunnel
             dev.cluvex.zedsecure.ui.settings.PerAppTarget(
                 id = profile.id,
-                name = profile.name,
+                name = dev.cluvex.zedsecure.domain.config.LazyLanePolicy.fixMasqueTypo(profile.name),
                 label = profile.engineLabel,
                 enabled = laneable,
                 reason = if (laneable) "" else laneUnsupportedReason,

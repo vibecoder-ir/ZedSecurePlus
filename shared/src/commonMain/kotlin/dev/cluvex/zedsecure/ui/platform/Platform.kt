@@ -42,26 +42,59 @@ interface Platform {
     fun saveFile(name: String, mime: String, bytes: ByteArray) {}
 
     /**
-     * Personal MITM CA (zed-mitm-ca.crt/zed-mitm-ca.key) for MITM-DomainFronting
-     * and the Apps Script fetch relay. Platforms without an asset dir
-     * the core reads report [MitmCaInfo.supported] = false.
+     * Personal CAs, one pair per [PersonalCaKind] in separate storage
+     * dirs: MITM = mycert.crt/mycert.key (asset dir, raw-config
+     * reference), MHR = mhr-ca.crt/mhr-ca.key (fetch relay leaves).
+     * Generating/replacing one never touches the other. Platforms
+     * without that storage report [MitmCaInfo.supported] = false.
      */
-    fun mitmCaInfo(): MitmCaInfo = MitmCaInfo(supported = false, present = false)
+    fun caInfo(kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind): MitmCaInfo =
+        MitmCaInfo(supported = false, present = false, kind = kind)
 
-    /** Generates the CA when absent; [force] replaces an existing pair. */
-    fun generateMitmCa(force: Boolean): MitmCaInfo = mitmCaInfo()
+    /** Generates that kind's CA when absent; [force] replaces its pair only. */
+    fun generateCa(kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind, force: Boolean): MitmCaInfo =
+        caInfo(kind)
 
-    /** zed-mitm-ca.crt PEM bytes for share/export (never the private key). */
-    fun mitmCaCertPem(): ByteArray? = null
-
-    /** Generate CA if absent and open the Android CA installer (one tap). */
-    fun installMitmCertificate(): Boolean = false
+    /** That kind's cert PEM bytes for share/export (never the private key). */
+    fun caCertPem(kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind): ByteArray? = null
 
     /**
-     * Import a .crt/.key file into the asset dir, auto-saved as
-     * zed-mitm-ca.crt/.key (no save picker). Returns canonical name.
+     * Generate that kind's CA if absent and open the Android CA
+     * installer with its cert bytes + file name (one tap).
      */
-    fun importMitmCaFile(name: String, bytes: ByteArray): String? = null
+    fun installCaCertificate(kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind): Boolean = false
+
+    /**
+     * Save that kind's cert to the phone Downloads (MediaStore on
+     * Android 10+, app-external fallback below / on failure) under
+     * exactly its in-app file name. Returns a location label such as
+     * "Downloads/mhr-ca.crt", or null on failure.
+     */
+    fun saveCaCertToDownloads(kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind): String? = null
+
+    /**
+     * Import a .crt/.key file as that kind's pair, auto-saved under
+     * its canonical names (no save picker). Returns canonical name.
+     */
+    fun importCaFile(
+        kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind,
+        name: String,
+        bytes: ByteArray,
+    ): String? = null
+
+    // MITM-kind delegates kept for existing call sites.
+    fun mitmCaInfo(): MitmCaInfo = caInfo(dev.cluvex.zedsecure.domain.config.PersonalCaKind.MITM)
+
+    fun generateMitmCa(force: Boolean): MitmCaInfo =
+        generateCa(dev.cluvex.zedsecure.domain.config.PersonalCaKind.MITM, force)
+
+    fun mitmCaCertPem(): ByteArray? = caCertPem(dev.cluvex.zedsecure.domain.config.PersonalCaKind.MITM)
+
+    fun installMitmCertificate(): Boolean =
+        installCaCertificate(dev.cluvex.zedsecure.domain.config.PersonalCaKind.MITM)
+
+    fun importMitmCaFile(name: String, bytes: ByteArray): String? =
+        importCaFile(dev.cluvex.zedsecure.domain.config.PersonalCaKind.MITM, name, bytes)
 
     /** Resolve host to an IPv4 (mhrv-rs Auto-detect google_ip); blocking. */
     fun resolveIpv4(host: String): String? = null
@@ -216,4 +249,23 @@ data class MitmCaInfo(
     val subject: String = "",
     val notAfterMs: Long = 0,
     val fingerprintSha256: String = "",
-)
+    val kind: dev.cluvex.zedsecure.domain.config.PersonalCaKind =
+        dev.cluvex.zedsecure.domain.config.PersonalCaKind.MITM,
+    /**
+     * Best-effort Android user-CA-store presence by fingerprint:
+     * true = this exact cert is installed, false = store readable
+     * and it is not there, null = no cert yet / store unreadable.
+     */
+    val installed: Boolean? = null,
+) {
+    val certFile: String get() = kind.certFile
+    val keyFile: String get() = kind.keyFile
+
+    /** "AA:BB:CC:…:YY:ZZ" short form of [fingerprintSha256]. */
+    val fingerprintShort: String
+        get() {
+            val parts = fingerprintSha256.split(":").filter { it.isNotEmpty() }
+            return if (parts.size <= 5) fingerprintSha256
+            else (parts.take(3) + "…" + parts.takeLast(2)).joinToString(":")
+        }
+}

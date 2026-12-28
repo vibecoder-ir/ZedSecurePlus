@@ -24,7 +24,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * v12: family DoH cert fix, engine main + per-app lanes, lazy lane
+ * v12: DoH hostname/cert fix, engine main + per-app lanes, lazy lane
  * engines, domain/IP kill switch, opt-in PQ TLS. Zero-regression
  * anchors: PQ off and kill list empty leave configs unchanged.
  */
@@ -36,42 +36,42 @@ class RegressionV12Test {
     // ---- 1. DNS -------------------------------------------------
 
     @Test
-    fun familyDohIsHostnameWithHostsPinInXray() {
+    fun cloudflareDohIsHostnameWithHostsPinInXray() {
         assertEquals(
-            "https://family.cloudflare-dns.com/dns-query",
-            AdultBlock.FAMILY_DOH,
+            "https://cloudflare-dns.com/dns-query",
+            AdultBlock.CLOUDFLARE_DOH,
         )
         val front = XrayJsonBuilder.buildEngineFront(
             XrayJsonBuilder.EngineFront(port = 10900),
         )
-        assertFalse(front.contains("https://1.1.1.3/dns-query"))
+        assertFalse(front.contains("https://1.1.1.1/dns-query"))
         val root = parse(front)
         val dns = root["dns"]!!.jsonObject
         val hosts = dns["hosts"]!!.jsonObject
         assertEquals(
-            listOf("1.1.1.3", "1.0.0.3"),
-            hosts[AdultBlock.FAMILY_DOH_HOST]!!.jsonArray
+            listOf("1.1.1.1", "1.0.0.1"),
+            hosts[AdultBlock.CLOUDFLARE_DOH_HOST]!!.jsonArray
                 .map { it.jsonPrimitive.content },
         )
         val servers = dns["servers"]!!.jsonArray
         assertTrue(servers.any {
-            it.jsonPrimitive.contentOrNull == AdultBlock.FAMILY_DOH
+            it.jsonPrimitive.contentOrNull == AdultBlock.CLOUDFLARE_DOH
         })
     }
 
     @Test
-    fun familyDohSingBoxPinnedIpWithServerName() {
-        val servers = SingBoxConfigs.familyDnsServers(detour = "app-default")
-        val family = servers.first {
+    fun cloudflareDohSingBoxPinnedIpWithServerName() {
+        val servers = SingBoxConfigs.cloudflareDnsServers(detour = "app-default")
+        val dohServer = servers.first {
             it["tag"]?.jsonPrimitive?.contentOrNull == AdultBlock.SINGBOX_DNS_TAG
         }
-        assertEquals("https", family["type"]!!.jsonPrimitive.content)
-        assertEquals("1.1.1.3", family["server"]!!.jsonPrimitive.content)
+        assertEquals("https", dohServer["type"]!!.jsonPrimitive.content)
+        assertEquals("1.1.1.1", dohServer["server"]!!.jsonPrimitive.content)
         assertEquals(
-            AdultBlock.FAMILY_DOH_HOST,
-            family["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content,
+            AdultBlock.CLOUDFLARE_DOH_HOST,
+            dohServer["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content,
         )
-        assertEquals("app-default", family["detour"]!!.jsonPrimitive.content)
+        assertEquals("app-default", dohServer["detour"]!!.jsonPrimitive.content)
         // Per-app front carries the same fixed resolver.
         val front = parse(
             PerAppFront.build(
@@ -84,15 +84,15 @@ class RegressionV12Test {
             .map { it.jsonObject }
         assertTrue(dnsServers.any {
             it["tls"]?.jsonObject?.get("server_name")
-                ?.jsonPrimitive?.contentOrNull == AdultBlock.FAMILY_DOH_HOST
+                ?.jsonPrimitive?.contentOrNull == AdultBlock.CLOUDFLARE_DOH_HOST
         })
     }
 
     @Test
-    fun serverlessRawDnsHostnamePinAndAsIsFamilyOutbound() {
+    fun serverlessRawDnsNoForcedResolverInjected() {
         // Superseded by v14: Serverless keeps its own DNS exactly
         // upstream; with no dns block only the module tag is added,
-        // no family resolver is injected (that killed DNS EOF).
+        // no Cloudflare resolver is injected (that killed DNS EOF).
         val raw = """
         {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
          "outbounds":[
@@ -101,7 +101,7 @@ class RegressionV12Test {
          "routing":{"rules":[{"type":"field","port":"443","outboundTag":"proxy"}]}}
         """.trimIndent()
         val out = XrayJsonBuilder.normalizeRawJson(raw)
-        assertFalse(out.contains(AdultBlock.FAMILY_DOH))
+        assertFalse(out.contains(AdultBlock.CLOUDFLARE_DOH))
         val root = parse(out)
         val dns = root["dns"]!!.jsonObject
         assertEquals("dns-module", dns["tag"]!!.jsonPrimitive.content)
@@ -284,6 +284,38 @@ class RegressionV12Test {
         assertFalse(
             LazyLanePolicy.matchesConnection(lane, "com.other.app", "app-default"),
         )
+        // v20: MAQUE typo in stored profile names displays as MASQUE.
+        assertEquals("MASQUE TCP", LazyLanePolicy.fixMasqueTypo("MAQUE TCP"))
+        assertEquals("Masque tcp", LazyLanePolicy.fixMasqueTypo("Maque tcp"))
+        assertEquals("masque", LazyLanePolicy.fixMasqueTypo("maque"))
+        assertEquals("MASQUE", LazyLanePolicy.fixMasqueTypo("MASQUE"))
+        assertEquals("MAQUETTE", LazyLanePolicy.fixMasqueTypo("MAQUETTE"))
+        // v20: waiting reason + starting timeout (no eternal states).
+        assertEquals(
+            LazyLanePolicy.LaneReason.AppNotOpened,
+            LazyLanePolicy.waitingReason(usageAccessGranted = true),
+        )
+        assertEquals(
+            LazyLanePolicy.LaneReason.NoUsageAccess,
+            LazyLanePolicy.waitingReason(usageAccessGranted = false),
+        )
+        assertFalse(
+            LazyLanePolicy.startTimedOut(
+                LazyLanePolicy.LaneState.Starting, now, now + LazyLanePolicy.START_TIMEOUT_MS - 1,
+            ),
+        )
+        assertTrue(
+            LazyLanePolicy.startTimedOut(
+                LazyLanePolicy.LaneState.Starting, now, now + LazyLanePolicy.START_TIMEOUT_MS,
+            ),
+        )
+        assertFalse(
+            LazyLanePolicy.startTimedOut(
+                LazyLanePolicy.LaneState.Waiting, now, now + LazyLanePolicy.START_TIMEOUT_MS,
+            ),
+        )
+        // Failed (incl. timeout) is retryable by trigger/manual start.
+        assertTrue(LazyLanePolicy.shouldStart(LazyLanePolicy.LaneState.Failed))
     }
 
     // ---- A. Domain/IP kill switch -------------------------------
@@ -359,12 +391,12 @@ class RegressionV12Test {
             (it["ip_cidr"] as? JsonArray)
                 ?.any { d -> d.jsonPrimitive.content == "203.0.113.0/24" } == true
         })
-        // Family DoH with server_name, direct detour.
+        // Cloudflare DoH with server_name, direct detour.
         val dnsServers = root["dns"]!!.jsonObject["servers"]!!.jsonArray
             .map { it.jsonObject }
         assertTrue(dnsServers.any {
             it["tls"]?.jsonObject?.get("server_name")
-                ?.jsonPrimitive?.contentOrNull == AdultBlock.FAMILY_DOH_HOST
+                ?.jsonPrimitive?.contentOrNull == AdultBlock.CLOUDFLARE_DOH_HOST
         })
         // Merge into sing-box front is idempotent.
         val front = PerAppFront.build(emptyList(), defaultXrayPort = 10808, auth = null)

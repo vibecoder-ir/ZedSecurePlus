@@ -382,18 +382,18 @@ class OpenConnectController(
             setMtu(if (ip.MTU in 576..9000) ip.MTU else 1400)
             ip.addr?.takeIf { it.isNotBlank() }?.let { addAddress(it, netmaskToPrefix(ip.netmask)) }
             ip.addr6?.takeIf { it.isNotBlank() }?.let { addAddress(it, prefix6(ip.netmask6)) }
-            // Adult block (always on): OpenConnect owns the TUN directly
-            // with no domain-routing layer, so the one lever here is DNS
-            // — force Cloudflare for Families (1.1.1.3/1.0.0.3) and ignore
-            // gateway-assigned / fallback resolvers, which are unfiltered.
+            // OpenConnect owns the TUN directly with no domain-routing
+            // layer, so no adult routing rule can run on this path.
+            // DNS is forced to normal Cloudflare (1.1.1.1/1.0.0.1),
+            // ignoring gateway-assigned / fallback resolvers.
             // [fallbackDns] is kept in the constructor for call-site
             // compatibility but no longer used.
             @Suppress("UNUSED_EXPRESSION") fallbackDns
-            val dns = dev.cluvex.zedsecure.domain.config.AdultBlock.FAMILY_DNS_IPS
+            val dns = dev.cluvex.zedsecure.domain.config.AdultBlock.CLOUDFLARE_DNS_IPS
             dns.forEach { d -> runCatching { addDnsServer(d) } }
             onLog(
                 PRG_INFO,
-                "DNS forced to Cloudflare for Families ${dns.joinToString(", ")} (adult block, always on)",
+                "DNS forced to normal Cloudflare ${dns.joinToString(", ")} (gateway DNS ignored; no routing layer on this path)",
             )
 
             (ip.domain.orEmpty().split(' ', ',') + ip.splitDNS.orEmpty())

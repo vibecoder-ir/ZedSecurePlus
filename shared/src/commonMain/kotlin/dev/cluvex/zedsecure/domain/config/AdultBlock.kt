@@ -4,15 +4,17 @@ package dev.cluvex.zedsecure.domain.config
  * Adult-content block: ABSOLUTE and always on. There is deliberately no
  * setting, toggle, ruleset switch or profile field that can disable it —
  * every config builder in this app injects it unconditionally, ahead of
- * user rules, per-app lanes, direct/bypass rules and raw-JSON routing,
- * and forces DNS to Cloudflare for Families (malware + adult) DoH.
+ * user rules, per-app lanes, direct/bypass rules and raw-JSON routing.
  *
- * Layers (fail-closed — each works without the others):
+ * The block is routing-only — there is no filtering-DNS layer:
  *  1. `geosite:category-porn` when the downloaded geo files carry it.
  *  2. Keyword / token-regex domain rules (below), always emitted, so a
  *     missing or stale geosite.dat never opens the block.
- *  3. Family DoH for every resolver the app controls, so even a domain
- *     no rule matches resolves to 0.0.0.0 / NXDOMAIN upstream.
+ *  3. Adult TLD suffixes (sing-box) / the same rules as reject.
+ *
+ * Where a builder forces a resolver at all, it forces the normal,
+ * unfiltered Cloudflare DoH below (or keeps the config's own DNS,
+ * e.g. Serverless/MITM raw) — DNS never does the adult filtering.
  *
  * False-positive care: ambiguous words (sex, adult, cock, dick, anal…)
  * only match as a whole label/token — `essex`, `sussex`, `sextant`,
@@ -33,31 +35,27 @@ object AdultBlock {
         dev.cluvex.zedsecure.core.LogBus.append(ROUTING_LOG_LINE)
     }
 
-    /** Cloudflare for Families DoH (blocks malware + adult content).
-     *  Hostname form is REQUIRED: the family endpoint's certificate
-     *  carries no IP SANs, so the v9-v11 IP-literal URL
-     *  (https://1.1.1.3/dns-query) failed every TLS handshake with
-     *  x509 "no IP SANs" and DNS was dead on every engine. The
-     *  hostname is never resolved through an unfiltered resolver:
-     *  Xray pins it in dns.hosts to [FAMILY_DNS_IPS], sing-box dials
-     *  the pinned IP with tls.server_name = [FAMILY_DOH_HOST]. The
-     *  SNI is therefore visible on a direct dial (Serverless family
-     *  freedom), but a valid cert beats a resolver that can never
-     *  connect; through a proxy/detour the SNI rides the tunnel. */
-    const val FAMILY_DOH = "https://family.cloudflare-dns.com/dns-query"
-    const val FAMILY_DOH_HOST = "family.cloudflare-dns.com"
+    /** Normal (unfiltered) Cloudflare DoH, forced only where a
+     *  builder must pin a resolver. Hostname form: Xray pins it in
+     *  dns.hosts to [CLOUDFLARE_DNS_IPS] so bootstrapping it needs
+     *  no other lookup; sing-box dials the pinned IP with
+     *  tls.server_name = [CLOUDFLARE_DOH_HOST]. Through a
+     *  proxy/detour the SNI rides the tunnel. */
+    const val CLOUDFLARE_DOH = "https://cloudflare-dns.com/dns-query"
+    const val CLOUDFLARE_DOH_HOST = "cloudflare-dns.com"
 
-    /** Same family filter over plain DNS, for TUN `addDnsServer` slots
-     *  that only accept IPs (OpenConnect TUN, VpnService.Builder). */
-    val FAMILY_DNS_IPS = listOf("1.1.1.3", "1.0.0.3")
+    /** Same normal resolver over plain DNS, for TUN `addDnsServer`
+     *  slots that only accept IPs (OpenConnect TUN,
+     *  VpnService.Builder). */
+    val CLOUDFLARE_DNS_IPS = listOf("1.1.1.1", "1.0.0.1")
 
     /** Xray blackhole tag used in raw-JSON configs, where a user-supplied
      *  outbound already named "block" might not be a blackhole at all. */
     const val XRAY_BLOCK_TAG = "zed-adult-block"
 
     /** sing-box DNS server tags injected by SingBoxConfigs/PerAppFront. */
-    const val SINGBOX_DNS_TAG = "zed-adult-family-dns"
-    const val SINGBOX_DNS_BOOTSTRAP_TAG = "zed-adult-family-bootstrap"
+    const val SINGBOX_DNS_TAG = "zed-dns"
+    const val SINGBOX_DNS_BOOTSTRAP_TAG = "zed-dns-bootstrap"
 
     const val GEOSITE = "geosite:category-porn"
 
@@ -110,8 +108,8 @@ object AdultBlock {
     }
 
     /** True when [host] matches the keyword/token layer. Used to strip
-     *  user DNS-host pins that would resolve an adult name around the
-     *  family resolver. Geosite membership cannot be checked here. */
+     *  user DNS-host pins that would resolve an adult name around
+     *  the routing block. Geosite membership cannot be checked. */
     fun matches(host: String): Boolean {
         val h = host.trim().lowercase().removePrefix("domain:").removePrefix("full:")
         if (h.isEmpty()) return false

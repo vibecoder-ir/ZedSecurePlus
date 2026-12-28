@@ -28,6 +28,7 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,12 +40,14 @@ import androidx.compose.ui.unit.dp
 import dev.cluvex.zedsecure.data.config.ConfigRepository
 import dev.cluvex.zedsecure.domain.config.AppsScriptProfile
 import dev.cluvex.zedsecure.domain.config.MitmDomainFronting
+import dev.cluvex.zedsecure.domain.config.PersonalCaKind
 import dev.cluvex.zedsecure.shared.resources.Res
 import dev.cluvex.zedsecure.shared.resources.*
 import dev.cluvex.zedsecure.ui.components.PickerField
 import dev.cluvex.zedsecure.ui.platform.LocalPlatform
 import dev.cluvex.zedsecure.ui.platform.appVerticalScroll
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.compose.resources.StringResource
@@ -349,51 +352,24 @@ fun AppsScriptSheet(
                 Slider(value = coalesceMax, onValueChange = { coalesceMax = it }, valueRange = 0f..2000f)
                 RelayField(upstreamSocks5, Res.string.mhr_upstream) { upstreamSocks5 = it }
                 Text(stringResource(Res.string.mhr_upstream_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                var caStatus by remember { mutableStateOf(platform.mitmCaInfo()) }
-                Text(
-                    if (caStatus.present) {
-                        stringResource(Res.string.mitm_ca_status_present, caStatus.fingerprintSha256)
-                    } else stringResource(Res.string.mitm_ca_status_missing),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            val pick = platform.pickFileBytes() ?: return@launch
-                            val saved = withContext(Dispatchers.IO) {
-                                platform.importMitmCaFile(pick.name, pick.bytes)
-                            }
-                            caStatus = platform.mitmCaInfo()
-                            platform.toast(
-                                if (saved != null) getString(Res.string.mitm_ca_imported, saved)
-                                else getString(Res.string.mitm_ca_import_failed),
-                            )
-                        }
-                    },
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                ) { Text(stringResource(Res.string.mitm_ca_import)) }
-                Button(
-                    onClick = {
-                        scope.launch {
-                            withContext(Dispatchers.IO) { platform.installMitmCertificate() }
-                            caStatus = platform.mitmCaInfo()
-                        }
-                    },
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth().height(54.dp),
-                ) { Text(stringResource(Res.string.mhr_install_cert), fontWeight = FontWeight.SemiBold) }
-                Text(stringResource(Res.string.mhr_cert_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Text(
                 stringResource(Res.string.apps_script_deploy_warning),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
+            // Fetch/MHR HTTPS leaves are signed by the MHR CA
+            // (mhr-ca.*), separate from MITM mycert.* — shown for
+            // MasterHttpRelay and for Zyrln fetch/auto alike.
             if (kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY || mode != AppsScriptProfile.MODE_TUNNEL) {
                 Text(
-                    stringResource(Res.string.mitm_install_steps),
+                    stringResource(Res.string.mhr_ca_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                PersonalCaControls(PersonalCaKind.MHR)
+                Text(
+                    stringResource(Res.string.mhr_cert_note),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -415,7 +391,7 @@ fun AppsScriptSheet(
 
 /**
  * MITM-DomainFronting sheet: description, personal CA generation /
- * export (zed-mitm-ca.crt only — the key never leaves the app), Android
+ * export (mycert.crt only — the key never leaves the app), Android
  * install steps, and the one-tap subscription import (fragA/fragB/oob
  * raw JSON profiles).
  */
@@ -427,9 +403,7 @@ fun MitmSheet(
 ) {
     val platform = LocalPlatform.current
     val scope = rememberCoroutineScope()
-    var caInfo by remember { mutableStateOf(platform.mitmCaInfo()) }
     var importing by remember { mutableStateOf(false) }
-    var confirmRegenerate by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -455,98 +429,7 @@ fun MitmSheet(
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
-            when {
-                !caInfo.supported -> Text(
-                    stringResource(Res.string.mitm_ca_unsupported),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error,
-                )
-                !caInfo.present -> Text(
-                    stringResource(Res.string.mitm_ca_missing),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                else -> Text(
-                    stringResource(
-                        Res.string.mitm_ca_present,
-                        caInfo.subject,
-                        formatCaDate(caInfo.notAfterMs),
-                        caInfo.fingerprintSha256,
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (caInfo.supported && !caInfo.present) {
-                Button(
-                    onClick = {
-                        scope.launch {
-                            caInfo = withContext(Dispatchers.Default) { platform.generateMitmCa(force = false) }
-                        }
-                    },
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth().height(54.dp),
-                ) { Text(stringResource(Res.string.mitm_ca_generate), fontWeight = FontWeight.SemiBold) }
-            }
-            if (caInfo.supported && caInfo.present) {
-                OutlinedButton(
-                    onClick = {
-                        platform.mitmCaCertPem()?.let { pem ->
-                            platform.shareFiles(listOf(MitmDomainFronting.CERT_FILE to pem))
-                        }
-                    },
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                ) { Text(stringResource(Res.string.mitm_ca_export)) }
-                Button(
-                    onClick = {
-                        scope.launch {
-                            withContext(Dispatchers.IO) { platform.installMitmCertificate() }
-                            caInfo = platform.mitmCaInfo()
-                        }
-                    },
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth().height(54.dp),
-                ) { Text(stringResource(Res.string.mhr_install_cert), fontWeight = FontWeight.SemiBold) }
-                OutlinedButton(
-                    onClick = {
-                        if (!confirmRegenerate) {
-                            confirmRegenerate = true
-                        } else {
-                            confirmRegenerate = false
-                            scope.launch {
-                                caInfo = withContext(Dispatchers.Default) { platform.generateMitmCa(force = true) }
-                            }
-                        }
-                    },
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                ) { Text(stringResource(Res.string.mitm_ca_regenerate)) }
-            }
-            Text(
-                if (caInfo.present) {
-                    stringResource(Res.string.mitm_ca_status_present, caInfo.fingerprintSha256)
-                } else stringResource(Res.string.mitm_ca_status_missing),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            OutlinedButton(
-                onClick = {
-                    scope.launch {
-                        val pick = platform.pickFileBytes() ?: return@launch
-                        val saved = withContext(Dispatchers.IO) {
-                            platform.importMitmCaFile(pick.name, pick.bytes)
-                        }
-                        caInfo = platform.mitmCaInfo()
-                        platform.toast(
-                            if (saved != null) getString(Res.string.mitm_ca_imported, saved)
-                            else getString(Res.string.mitm_ca_import_failed),
-                        )
-                    }
-                },
-                shape = RoundedCornerShape(18.dp),
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-            ) { Text(stringResource(Res.string.mitm_ca_import)) }
+            PersonalCaControls(PersonalCaKind.MITM)
             Text(
                 stringResource(Res.string.mitm_install_steps),
                 style = MaterialTheme.typography.bodySmall,
@@ -579,6 +462,161 @@ fun MitmSheet(
                 )
             }
         }
+    }
+}
+
+/**
+ * One personal CA pair's controls (MITM mycert.* or MHR mhr-ca.*):
+ * generate/regenerate, save the cert to Downloads under its exact
+ * in-app name, export/share, one-tap Android install, import, and
+ * installed-in-user-CA-store status (fingerprint match, refreshed
+ * while the sheet is open so returning from the installer updates
+ * it). The private key is never exported here.
+ */
+@Composable
+private fun PersonalCaControls(kind: PersonalCaKind) {
+    val platform = LocalPlatform.current
+    val scope = rememberCoroutineScope()
+    var info by remember(kind) { mutableStateOf(platform.caInfo(kind)) }
+    var confirmRegenerate by remember(kind) { mutableStateOf(false) }
+    LaunchedEffect(kind) {
+        while (true) {
+            delay(2_500)
+            info = withContext(Dispatchers.IO) { platform.caInfo(kind) }
+        }
+    }
+    suspend fun refresh() {
+        info = withContext(Dispatchers.IO) { platform.caInfo(kind) }
+    }
+    when {
+        !info.supported -> Text(
+            stringResource(Res.string.mitm_ca_unsupported),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.error,
+        )
+        !info.present -> Text(
+            stringResource(Res.string.ca_pair_missing, kind.certFile, kind.keyFile),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        else -> {
+            Text(
+                stringResource(
+                    Res.string.ca_pair_present,
+                    kind.certFile,
+                    kind.keyFile,
+                    info.fingerprintShort,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                when (info.installed) {
+                    true -> stringResource(Res.string.ca_status_installed, info.fingerprintShort)
+                    false -> stringResource(
+                        Res.string.ca_status_not_installed,
+                        kind.certFile,
+                        info.fingerprintShort,
+                    )
+                    null -> stringResource(Res.string.ca_status_unknown, info.fingerprintShort)
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (info.installed == true) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.error
+                },
+            )
+        }
+    }
+    if (info.supported && !info.present) {
+        Button(
+            onClick = {
+                scope.launch {
+                    info = withContext(Dispatchers.Default) { platform.generateCa(kind, force = false) }
+                }
+            },
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().height(54.dp),
+        ) {
+            Text(
+                stringResource(Res.string.ca_generate, kind.certFile, kind.keyFile),
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
+    if (info.supported && info.present) {
+        Button(
+            onClick = {
+                scope.launch {
+                    withContext(Dispatchers.IO) { platform.installCaCertificate(kind) }
+                    refresh()
+                }
+            },
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().height(54.dp),
+        ) {
+            Text(
+                stringResource(Res.string.ca_install, kind.certFile),
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    val saved = withContext(Dispatchers.IO) { platform.saveCaCertToDownloads(kind) }
+                    refresh()
+                    platform.toast(
+                        if (saved != null) getString(Res.string.ca_saved_downloads, saved)
+                        else getString(Res.string.ca_save_failed, kind.certFile),
+                    )
+                }
+            },
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) { Text(stringResource(Res.string.ca_save_downloads, kind.certFile)) }
+        OutlinedButton(
+            onClick = {
+                platform.caCertPem(kind)?.let { pem ->
+                    platform.shareFiles(listOf(kind.certFile to pem))
+                }
+            },
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) { Text(stringResource(Res.string.ca_export_share, kind.certFile)) }
+        OutlinedButton(
+            onClick = {
+                if (!confirmRegenerate) {
+                    confirmRegenerate = true
+                } else {
+                    confirmRegenerate = false
+                    scope.launch {
+                        info = withContext(Dispatchers.Default) { platform.generateCa(kind, force = true) }
+                    }
+                }
+            },
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) { Text(stringResource(Res.string.ca_regenerate, kind.certFile)) }
+    }
+    if (info.supported) {
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    val pick = platform.pickFileBytes() ?: return@launch
+                    val saved = withContext(Dispatchers.IO) {
+                        platform.importCaFile(kind, pick.name, pick.bytes)
+                    }
+                    refresh()
+                    platform.toast(
+                        if (saved != null) getString(Res.string.ca_imported, saved)
+                        else getString(Res.string.mitm_ca_import_failed),
+                    )
+                }
+            },
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) { Text(stringResource(Res.string.ca_import_file, kind.certFile, kind.keyFile)) }
     }
 }
 

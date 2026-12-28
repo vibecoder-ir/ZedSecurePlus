@@ -3,6 +3,8 @@ package dev.cluvex.zedsecure.core
 import android.content.Context
 import android.os.Build
 import dev.cluvex.zedsecure.core.AppLog as Log
+import dev.cluvex.zedsecure.domain.config.MitmDomainFronting
+import dev.cluvex.zedsecure.domain.config.PersonalCaKind
 import libv2ray.CoreCallbackHandler
 import libv2ray.CoreController
 import libv2ray.Libv2ray
@@ -88,6 +90,20 @@ object XrayController {
         get() = controller?.isRunning ?: false
 
     fun start(configJson: String): Boolean {
+        // MITM raw configs reference mycert.crt/.key in the asset
+        // dir; make sure the pair exists before the core loads it.
+        // (A previous-name reference that reached here unrewritten
+        // still triggers ensure(), which migrates the pair.)
+        if (MitmDomainFronting.CERT_FILE in configJson ||
+            MitmDomainFronting.KEY_FILE in configJson ||
+            MitmDomainFronting.LEGACY_CERT_FILE in configJson ||
+            MitmDomainFronting.LEGACY_KEY_FILE in configJson
+        ) {
+            appContext?.let { ctx ->
+                val material = MitmCa.ensure(ctx, PersonalCaKind.MITM)
+                Log.i(TAG, "MITM CA ensure ca=mycert.crt present=${material != null} fp=${MitmCa.state(ctx, PersonalCaKind.MITM).fingerprintSha256.take(23)}")
+            }
+        }
         val c = ready() ?: return false
         if (c.isRunning) stopQuietly(c)
         lastError = null

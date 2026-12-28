@@ -66,13 +66,21 @@ object CustomConfig {
      * MITM-DomainFronting / serverless-like raw config: no real
      * external proxy outbound — only freedom/direct/dns/blackhole/
      * loopback plus socks/http outbounds dialing 127.0.0.1 (the
-     * config's own MITM inbounds, e.g. 10808/11666/11777). Family
-     * DoH forced into such a config dials direct and dies EOF
-     * (A54 log: maskedEgress=null familyDnsOut=zed-family-dns-out),
+     * config's own MITM inbounds, e.g. 10808/11666/11777). A forced
+     * resolver in such a config dials direct and dies EOF (A54 log),
      * so it must keep its own DNS exactly like Serverless.
      */
     fun isMitmOrServerless(rawJson: String): Boolean {
         if (isServerless(rawJson)) return true
+        // Robust markers (v20): remarks / tls-decrypt inbounds /
+        // certificateFile identify MITM-DomainFronting even if a
+        // variant adds a socks/http outbound to a non-loopback
+        // helper; such configs must keep their own DNS verbatim.
+        val lower = rawJson.lowercase()
+        if ("mitm" in lower || "domainfronting" in lower || "domain-fronting" in lower ||
+            "serverless" in lower || "tls-decrypt" in lower ||
+            "certificatefile" in lower
+        ) return true
         val obj = runCatching { json.parseToJsonElement(Jsonc.strip(rawJson)) }.getOrNull() as? JsonObject ?: return false
         val outbounds = (obj["outbounds"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
         if (outbounds.isEmpty()) return false

@@ -163,11 +163,11 @@ object PerAppFront {
             putJsonObject("log") { put("level", "info") }
             putJsonObject("dns") {
                 // Only sing-box's own resolution; app DNS flows are routed
-                // per package below, never hijacked. Forced to Cloudflare
-                // for Families DoH (adult block, always on), detouring
-                // through the default Xray lane like everything else.
+                // per package below, never hijacked. Forced to normal
+                // Cloudflare DoH, detouring through the default Xray
+                // lane like everything else.
                 putJsonArray("servers") {
-                    SingBoxConfigs.familyDnsServers(detour = DEFAULT_TAG).forEach { add(it) }
+                    SingBoxConfigs.cloudflareDnsServers(detour = DEFAULT_TAG).forEach { add(it) }
                 }
                 put("final", AdultBlock.SINGBOX_DNS_TAG)
                 // IPv6 off: sing-box's own resolution must not hand
@@ -221,7 +221,7 @@ object PerAppFront {
                                 putJsonArray("domain") {
                                     listOf("cloudflare-dns.com", "dns.google", "dns.quad9.net",
                                         "doh.opendns.com", "dns.adguard-dns.com",
-                                        "mozilla.cloudflare-dns.com", "family.cloudflare-dns.com")
+                                        "mozilla.cloudflare-dns.com")
                                         .forEach { add(it) }
                                 }
                                 put("outbound", DIRECT_TAG)
@@ -232,7 +232,7 @@ object PerAppFront {
                                 putJsonArray("domain") {
                                     listOf("cloudflare-dns.com", "dns.google", "dns.quad9.net",
                                         "doh.opendns.com", "dns.adguard-dns.com",
-                                        "mozilla.cloudflare-dns.com", "family.cloudflare-dns.com")
+                                        "mozilla.cloudflare-dns.com")
                                         .forEach { add(it) }
                                 }
                                 put("action", "reject")
@@ -307,8 +307,8 @@ object PerAppFront {
      * rules into the main sing-box config. Lane rules go right after
      * the sniff/hijack-dns/package-guard prelude; guardForDevice then
      * inserts the adult reject ahead of them. DNS stays hijacked into
-     * the main config's family resolver (adult-safe; lane apps do not
-     * get per-lane DNS on a sing-box main). Idempotent: existing lane
+     * the main config's Cloudflare resolver (lane apps do not get
+     * per-lane DNS on a sing-box main). Idempotent: existing lane
      * outbounds/rules are replaced, never duplicated.
      */
     fun mergeIntoSingBoxMain(

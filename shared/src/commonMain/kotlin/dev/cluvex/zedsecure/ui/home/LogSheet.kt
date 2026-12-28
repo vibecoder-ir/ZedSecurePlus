@@ -143,6 +143,7 @@ private fun sourceName(source: LogSource): String = when (source) {
     LogSource.Tun -> "TUN"
     LogSource.Mhr -> "MHR"
     LogSource.Mitm -> "MITM"
+    LogSource.NetMerge -> "NetMerge"
     LogSource.App -> stringResource(Res.string.logs_source_app)
 }
 
@@ -162,6 +163,7 @@ private fun sourceColor(source: LogSource, dark: Boolean): Color = when (source)
     LogSource.Tun -> if (dark) Color(0xFFB78A66) else Color(0xFF8B6748)
     LogSource.Mhr -> if (dark) Color(0xFF64D2FF) else Color(0xFF0A84FF)
     LogSource.Mitm -> if (dark) Color(0xFFFF6482) else Color(0xFFD70040)
+    LogSource.NetMerge -> if (dark) Color(0xFF30D158) else Color(0xFF248A3D)
     LogSource.App -> if (dark) Color(0xFF98989D) else Color(0xFF6E6E73)
 }
 
@@ -222,7 +224,10 @@ fun LogPanel(modifier: Modifier, fill: Boolean, showTitle: Boolean = true, start
     LaunchedEffect(shown.size, picked) {
         if (shown.isNotEmpty() && atBottom) listState.scrollToItem(shown.lastIndex)
     }
-    val exportText = { if (sitesMode) connExport(shownSites) else shown.joinToString("\n") { LogBus.render(it) } }
+    // Export always carries App+NetMerge with the selected source
+    // (LogBus.exportEntries): the default Xray tab used to share a
+    // log with zero NetMerge/App lines in it.
+    val exportText = { if (sitesMode) connExport(shownSites) else LogBus.exportEntries(selected, query).joinToString("\n") { LogBus.render(it) } }
     val clearShown = { if (sitesMode) ConnectionFeed.clear() else LogBus.clear() }
 
     if (Noir.active) {

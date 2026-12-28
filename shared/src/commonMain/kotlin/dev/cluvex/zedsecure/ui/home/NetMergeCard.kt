@@ -38,6 +38,7 @@ import dev.cluvex.zedsecure.shared.resources.net_merge_one_network
 import dev.cluvex.zedsecure.shared.resources.net_merge_present
 import dev.cluvex.zedsecure.shared.resources.net_merge_probe_failed
 import dev.cluvex.zedsecure.shared.resources.net_merge_probing
+import dev.cluvex.zedsecure.shared.resources.net_merge_measured_share
 import dev.cluvex.zedsecure.shared.resources.net_merge_share
 import dev.cluvex.zedsecure.shared.resources.net_merge_split_evenly
 import dev.cluvex.zedsecure.shared.resources.net_merge_sum
@@ -80,6 +81,22 @@ fun NetMergeHomeCard(modifier: Modifier = Modifier) {
     val ui = LocalNetMergeUi.current ?: return
     if (!LocalPlatform.current.supportsNetMerge) return
     val snap by NetMergeState.snapshot.collectAsStateWithLifecycle()
+    // Probe each network's public IP/ISP as soon as merging is on
+    // (or running): the lines below are on this card in every home
+    // design — Bento/Glass have no connection-detail section, so
+    // v18 never probed or showed them there at all.
+    LaunchedEffect(ui.enabled, snap.running) {
+        if (ui.enabled || snap.running) NetMergeState.requestProbe?.invoke(false)
+    }
+    // Idle snapshot shares are bandwidth-weighted; with split-evenly
+    // on (and no session running yet) preview the even split the
+    // controller will actually use.
+    fun displayShare(net: NetMergeState.Net): Int =
+        if (ui.splitEvenly && !snap.running && snap.presentCount > 0) {
+            (100 + snap.presentCount / 2) / snap.presentCount
+        } else {
+            net.sharePercent
+        }
     Surface(
         shape = RoundedCornerShape(22.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -134,8 +151,15 @@ fun NetMergeHomeCard(modifier: Modifier = Modifier) {
                                     if (ui.enabled || snap.running) {
                                         " · " + stringResource(
                                             Res.string.net_merge_share,
-                                            net.sharePercent.toString(),
-                                        )
+                                            displayShare(net).toString(),
+                                        ) + if (snap.running && net.measuredSharePercent > 0) {
+                                            " · " + stringResource(
+                                                Res.string.net_merge_measured_share,
+                                                net.measuredSharePercent.toString(),
+                                            )
+                                        } else {
+                                            ""
+                                        }
                                     } else {
                                         ""
                                     }
@@ -143,6 +167,23 @@ fun NetMergeHomeCard(modifier: Modifier = Modifier) {
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
+                        )
+                    }
+                    if (net.present && (ui.enabled || snap.running)) {
+                        Text(
+                            text = when {
+                                net.publicIp != null -> ltrIsolate(
+                                    net.publicIp + (net.isp?.let { " · $it" } ?: ""),
+                                )
+                                net.probing -> stringResource(Res.string.net_merge_probing)
+                                net.probeFailed -> stringResource(Res.string.net_merge_probe_failed)
+                                else -> "—"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 110.dp, top = 1.dp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -225,7 +266,14 @@ fun NetMergeNetworksSection(modifier: Modifier = Modifier) {
                                 " · " + stringResource(
                                     Res.string.net_merge_share,
                                     net.sharePercent.toString(),
-                                )
+                                ) + if (net.measuredSharePercent > 0) {
+                                    " · " + stringResource(
+                                        Res.string.net_merge_measured_share,
+                                        net.measuredSharePercent.toString(),
+                                    )
+                                } else {
+                                    ""
+                                }
                             } else {
                                 ""
                             },

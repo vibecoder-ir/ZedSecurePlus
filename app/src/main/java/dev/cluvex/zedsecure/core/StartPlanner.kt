@@ -116,21 +116,19 @@ class StartPlanner(context: Context) {
         val aetherChain = shape as? ConfigRepository.AetherShape.Chained
         dev.cluvex.zedsecure.domain.config.AdultBlock.logRouting()
         // Adult block is always on in every mode. The platform
-        // (system) IKEv2 VPN has no domain-routing layer and its
-        // profile API cannot pin DNS servers, so the gateway's
-        // unfiltered DNS would be the only resolver and no adult
-        // rule could run. Force the sing-box form (adult reject +
-        // family DoH via guardForDevice) whenever it is usable;
-        // when it is not (certificate auth with only a KeyChain
-        // alias, no PEM), fail closed instead of connecting
-        // unfiltered.
+        // (system) IKEv2 VPN has no domain-routing layer, so no
+        // adult reject rule could run there. Force the sing-box
+        // form (adult reject + normal Cloudflare DoH via
+        // guardForDevice) whenever it is usable; when it is not
+        // (certificate auth with only a KeyChain alias, no PEM),
+        // fail closed instead of connecting without the block.
         if (aetherChain == null && profile.isSystemIkev2) {
             val ikev2 = profile.ikev2Settings()
             if (ikev2 == null || !ikev2.copy(engine = Ikev2Engine.SING_BOX).isValid) {
                 LogBus.append(
                     "E/AdultBlock stage=ikev2 system engine cannot enforce the " +
                         "always-on adult block and the sing-box form is unusable " +
-                        "(certificate auth needs PEM material); refusing to connect unfiltered",
+                        "(certificate auth needs PEM material); refusing to connect without the adult routing block",
                 )
                 return Plan.Failure(
                     appContext.getString(R.string.ikev2_adult_block_needs_singbox),

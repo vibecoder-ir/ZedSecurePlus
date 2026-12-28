@@ -20,7 +20,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /** v9 regressions from the A54 log 2026-12-28: per-app browsers dead
- *  on ip_version=6 reject, Aether credential clobber, family DoH EOF. */
+ *  on ip_version=6 reject, Aether credential clobber, forced-DoH EOF. */
 class RegressionV10Test {
 
     private fun parse(json: String): JsonObject =
@@ -51,16 +51,16 @@ class RegressionV10Test {
         )
         assertEquals("predefined", dnsRules[0]["action"]!!.jsonPrimitive.content)
         assertEquals("NOERROR", dnsRules[0]["rcode"]!!.jsonPrimitive.content)
-        // Family server dials the pinned IP with the hostname as TLS
-        // server_name (cert has no IP SANs; bare IP failed x509).
+        // Cloudflare server dials the pinned 1.1.1.1 with the hostname
+        // as TLS server_name.
         val servers = dns["servers"]!!.jsonArray.map { it.jsonObject }
-        val family = servers.first {
+        val dohServer = servers.first {
             it["tag"]?.jsonPrimitive?.contentOrNull == AdultBlock.SINGBOX_DNS_TAG
         }
-        assertEquals("1.1.1.3", family["server"]!!.jsonPrimitive.content)
+        assertEquals("1.1.1.1", dohServer["server"]!!.jsonPrimitive.content)
         assertEquals(
-            AdultBlock.FAMILY_DOH_HOST,
-            family["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content,
+            AdultBlock.CLOUDFLARE_DOH_HOST,
+            dohServer["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content,
         )
 
         val rules = rulesOf(root)
@@ -136,15 +136,15 @@ class RegressionV10Test {
         val settings = proxy["settings"]!!.jsonObject
         assertFalse(settings.containsKey("user"))
         assertFalse(settings.containsKey("pass"))
-        // Family DoH is hostname + hosts pin everywhere in the front
-        // (IP-literal URL failed x509: no IP SANs on the cert).
-        assertFalse(out.contains("https://1.1.1.3/dns-query"))
-        assertTrue(out.contains(AdultBlock.FAMILY_DOH))
-        assertTrue(out.contains(AdultBlock.FAMILY_DOH_HOST))
+        // Normal Cloudflare DoH is hostname + hosts pin in the front,
+        // never an IP-literal URL.
+        assertFalse(out.contains("https://1.1.1.1/dns-query"))
+        assertTrue(out.contains(AdultBlock.CLOUDFLARE_DOH))
+        assertTrue(out.contains(AdultBlock.CLOUDFLARE_DOH_HOST))
     }
 
     @Test
-    fun serverlessRawKeepsOwnDnsRuleAndFamilyHostnamePin() { // v14: own dns verbatim, no family
+    fun serverlessRawKeepsOwnDnsRuleVerbatim() { // v14: own dns verbatim, no forced DoH
         val raw = """
         {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
          "outbounds":[
@@ -183,12 +183,12 @@ class RegressionV10Test {
             "https://dns.google/dns-query",
             servers[0].jsonObject["address"]!!.jsonPrimitive.content,
         )
-        assertFalse(out.contains(AdultBlock.FAMILY_DOH))
+        assertFalse(out.contains(AdultBlock.CLOUDFLARE_DOH))
     }
 
     @Test
-    fun serverlessRawWithoutDnsRuleGetsFamilyFreedom() {
-        // Superseded by v14: no family freedom, no prepended
+    fun serverlessRawWithoutDnsRuleGetsNoForcedDnsOutbound() {
+        // Superseded by v14: no forced-DNS outbound, no prepended
         // dns-module rule; port 53 hijacks into the own dns-module
         // and the config's own rules decide its egress.
         val raw = """
@@ -202,7 +202,7 @@ class RegressionV10Test {
         val root = parse(out)
         val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject }
         assertFalse(outbounds.any {
-            it["tag"]?.jsonPrimitive?.contentOrNull == "zed-family-dns-out"
+            it["tag"]?.jsonPrimitive?.contentOrNull == "zed-dns-out"
         })
         val rules = (root["routing"]!!.jsonObject["rules"] as JsonArray)
             .map { it.jsonObject }

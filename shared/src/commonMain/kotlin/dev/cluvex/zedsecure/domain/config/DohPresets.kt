@@ -1,7 +1,7 @@
 package dev.cluvex.zedsecure.domain.config
 
 /** DoH preset servers, the same list and order as SlipNet's DoH
- * profile screen (29 presets). */
+ * profile screen (26 presets). */
 object DohPresets {
     data class Server(val name: String, val url: String)
 
@@ -19,14 +19,11 @@ object DohPresets {
         Server("42l Association", "https://doh.42l.fr/dns-query"),
         Server("Andrews & Arnold", "https://dns.aa.net.uk/dns-query"),
         Server("IIJ Japan", "https://public.dns.iij.jp/dns-query"),
-        Server("DNS for Family", "https://dns-doh.dnsforfamily.com/dns-query"),
         Server("Rethink DNS", "https://sky.rethinkdns.com/dns-query"),
         Server("JoinDNS4EU", "https://unfiltered.joindns4.eu/dns-query"),
         Server("AdGuard DNS", "https://dns.adguard.com/dns-query"),
         Server("AdGuard Unfiltered", "https://unfiltered.adguard-dns.com/dns-query"),
         Server("Cloudflare Security", "https://security.cloudflare-dns.com/dns-query"),
-        Server("Cloudflare Family", "https://family.cloudflare-dns.com/dns-query"),
-        Server("CleanBrowsing Family", "https://doh.cleanbrowsing.org/doh/family-filter/"),
         Server("DNS4EU Protective", "https://protective.joindns4.eu/dns-query"),
         Server("Cisco Umbrella", "https://doh.umbrella.com/dns-query"),
         Server("Mozilla DNS", "https://mozilla.cloudflare-dns.com/dns-query"),

@@ -12,7 +12,7 @@ import org.junit.Test
 /**
  * v15, from the A54 MITM/MHR log: MITM-DomainFronting_v23 raw
  * config (own inbounds 10808/11666/11777, socks outbounds to
- * 127.0.0.1) got family DoH forced in and DNS died EOF;
+ * 127.0.0.1) got a forced DoH resolver and DNS died EOF;
  * MasterHttpRelay relay returned HTML (deployment access) and
  * MITM TLS failed CERTIFICATE_UNKNOWN (CA not trusted), with no
  * stage logs to prove either. Fix: MITM/serverless-like raw keeps
@@ -35,11 +35,11 @@ class RegressionV15Test {
     """.trimIndent()
 
     @Test
-    fun mitmRawKeepsOwnDnsNoFamily() {
+    fun mitmRawKeepsOwnDnsNoForcedDoh() {
         assertTrue(CustomConfig.isMitmOrServerless(mitmRaw))
         val out = XrayJsonBuilder.normalizeRawJson(mitmRaw)
-        assertFalse(out.contains("family.cloudflare-dns.com"))
-        assertFalse(out.contains("zed-family-dns-out"))
+        assertFalse(out.contains("cloudflare-dns.com"))
+        assertFalse(out.contains("zed-dns-out"))
         assertTrue(out.contains("dns.google"))
     }
 

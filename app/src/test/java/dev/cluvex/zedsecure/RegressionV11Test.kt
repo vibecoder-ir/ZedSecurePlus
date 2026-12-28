@@ -86,13 +86,13 @@ class RegressionV11Test {
         assertTrue(ruleIdx("app-in-a", "out-profile_a") in 1 until rules.size)
         assertTrue(ruleIdx("app-in-b", "out-profile_b") in 1 until rules.size)
         // Own DNS rule (string inboundTag form) and own dns block
-        // preserved verbatim (v14: no family injection into
+        // preserved verbatim (v14: no forced-DNS injection into
         // Serverless — it killed DNS EOF on the A54).
         assertTrue(rules.any {
             it["outboundTag"]?.jsonPrimitive?.contentOrNull == "tls-repack-dns"
         })
         assertFalse(outbounds.any {
-            it["tag"]?.jsonPrimitive?.contentOrNull == "zed-family-dns-out"
+            it["tag"]?.jsonPrimitive?.contentOrNull == "zed-dns-out"
         })
         val dnsServers = root["dns"]!!.jsonObject["servers"]!!.jsonArray
             .map { it.jsonObject }

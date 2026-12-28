@@ -55,8 +55,13 @@ object LocalProxyAuth {
                 // Serverless fallback/dialer inbounds dialed by the
                 // config's own outbounds) keep their auth untouched —
                 // passwording them broke the config's own paths.
+                // port+1 is our HTTP sibling ONLY when tagged as
+                // such: an imported internal inbound (MITM
+                // tls-decrypt helper, Serverless dialer) that merely
+                // sits on mainPort+1 must not be passworded — its
+                // own dialer presents no session credential.
                 val ours = tag == XRAY_SOCKS_TAG || (port != null && inboundPort == port) ||
-                    (port != null && inboundPort == port + 1) ||
+                    (tag == "http-in" && port != null && inboundPort == port + 1) ||
                     tag?.startsWith("app-in-") == true
                 if (inbound != null && ours && protocol in XRAY_SOCKS_PROTOCOLS && isLoopbackListen(listen)) {
                     val settings = inbound["settings"] as? JsonObject ?: JsonObject(emptyMap())

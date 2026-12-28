@@ -19,12 +19,13 @@ import org.junit.Test
 
 /**
  * v14, proven by the v13 A54 log: Serverless main started but every
- * DNS dial died EOF on the injected family DoH (dns-module ->
+ * DNS dial died EOF on the injected forced DoH (dns-module ->
  * tcp-oob-try), and the per-app front hijacked all app DNS into its
- * family resolver detouring via the default lane. Fix: Serverless
+ * forced resolver detouring via the default lane. Fix: Serverless
  * keeps its own dns + own DNS routing exactly upstream (adult
- * geosite rule first, port-53 hijack into its own dns-module, lanes
- * and kill switch still merge); the front never hijacks DNS, a
+ * geosite rule first, lanes and kill switch still merge; v20
+ * upstream-verbatim pass also dropped the port-53 hijack into its
+ * dns-module and forced sniffing); the front never hijacks DNS, a
  * sing-box main still does. Non-serverless raw is untouched.
  */
 class RegressionV14Test {
@@ -74,8 +75,8 @@ class RegressionV14Test {
             "1.2.3.4",
             dns["hosts"]!!.jsonObject["example.com"]!!.jsonPrimitive.content,
         )
-        assertFalse(out.contains(AdultBlock.FAMILY_DOH))
-        assertFalse(out.contains("zed-family-dns-out"))
+        assertFalse(out.contains(AdultBlock.CLOUDFLARE_DOH))
+        assertFalse(out.contains("zed-dns-out"))
         val rules = xrayRules(root)
         // Adult geosite/keyword rule first.
         assertEquals(
@@ -84,13 +85,11 @@ class RegressionV14Test {
         )
         // No prepended dns-module rule: own rules decide egress.
         assertFalse(rules.any { "dns-module" in inboundTags(it) })
-        // Port 53 from app inbounds hijacked into own dns-module.
-        val hijack = rules.first {
+        // v20: NO port-53 hijack — own routing decides DNS flows
+        // exactly upstream (adult rule is the only prepend).
+        assertFalse(rules.any {
             it["port"]?.jsonPrimitive?.contentOrNull == "53"
-        }
-        assertEquals("dns-out", hijack["outboundTag"]!!.jsonPrimitive.content)
-        assertTrue("socks-in" in inboundTags(hijack))
-        assertFalse("dns-module" in inboundTags(hijack))
+        })
         // Own rules preserved verbatim after the prepended block.
         assertEquals(
             listOf("tcp-oob-try", "tcp-direct"),
@@ -133,7 +132,8 @@ class RegressionV14Test {
             AdultBlock.XRAY_BLOCK_TAG,
             rules[0]["outboundTag"]!!.jsonPrimitive.content,
         )
-        // Lane inbound + lane rule + lane port-53 hijack present.
+        // Lane inbound + lane rule present; no lane port-53 rule
+        // into the main dns-module (lane DNS rides its own lane).
         val inbounds = root["inbounds"]!!.jsonArray.map { it.jsonObject }
         assertTrue(inbounds.any {
             it["tag"]?.jsonPrimitive?.contentOrNull == "app-in-a"
@@ -142,21 +142,20 @@ class RegressionV14Test {
             "app-in-a" in inboundTags(it) &&
                 it["outboundTag"]?.jsonPrimitive?.contentOrNull == "out-profile_a"
         })
-        assertTrue(rules.any {
+        assertFalse(rules.any {
             "app-in-a" in inboundTags(it) &&
-                it["port"]?.jsonPrimitive?.contentOrNull == "53" &&
-                it["outboundTag"]?.jsonPrimitive?.contentOrNull == "dns-out"
+                it["port"]?.jsonPrimitive?.contentOrNull == "53"
         })
         // Kill-switch rule merged, own dns still verbatim.
         assertTrue(rules.any {
             it["outboundTag"]?.jsonPrimitive?.contentOrNull ==
                 DomainKillSwitch.XRAY_BLOCK_TAG
         })
-        assertFalse(out.contains(AdultBlock.FAMILY_DOH))
+        assertFalse(out.contains(AdultBlock.CLOUDFLARE_DOH))
     }
 
     @Test
-    fun nonServerlessRawStillGetsFamilyDns() {
+    fun nonServerlessRawStillGetsCloudflareDns() {
         val raw = """
         {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
          "outbounds":[
@@ -168,7 +167,7 @@ class RegressionV14Test {
          "routing":{"rules":[{"type":"field","port":"443","outboundTag":"proxy"}]}}
         """.trimIndent()
         val out = XrayJsonBuilder.normalizeRawJson(raw)
-        assertTrue(out.contains(AdultBlock.FAMILY_DOH))
+        assertTrue(out.contains(AdultBlock.CLOUDFLARE_DOH))
         val rules = xrayRules(parse(out))
         // dns-module egress rule still prepended for non-serverless.
         assertTrue(rules.any {
@@ -208,7 +207,7 @@ class RegressionV14Test {
         val cleaned = SingBoxConfigs.guardForDevice(poisoned, hijackDns = false)
         assertFalse(cleaned.contains("hijack-dns"))
 
-        // Sing-box main (default): hijack + family resolver kept.
+        // Sing-box main (default): hijack + Cloudflare resolver kept.
         val main = SingBoxConfigs.guardForDevice(
             """{"inbounds":[{"type":"tun","tag":"tun-in"}],
                 "outbounds":[{"type":"direct","tag":"direct"}],
@@ -224,7 +223,7 @@ class RegressionV14Test {
             .map { it.jsonObject }
         assertTrue(servers.any {
             it["tls"]?.jsonObject?.get("server_name")
-                ?.jsonPrimitive?.contentOrNull == AdultBlock.FAMILY_DOH_HOST
+                ?.jsonPrimitive?.contentOrNull == AdultBlock.CLOUDFLARE_DOH_HOST
         })
     }
 }

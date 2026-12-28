@@ -7,7 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
-enum class LogSource { Xray, SingBox, Tor, Psiphon, Lantern, DnsTunnel, MasterDns, Ssh, OpenConnect, Ikev2, SniSpoof, Aether, Tun, Mhr, Mitm, App }
+enum class LogSource { Xray, SingBox, Tor, Psiphon, Lantern, DnsTunnel, MasterDns, Ssh, OpenConnect, Ikev2, SniSpoof, Aether, Tun, Mhr, Mitm, NetMerge, App }
 
 data class LogEntry(val time: Long, val source: LogSource, val level: Char, val text: String)
 
@@ -50,6 +50,10 @@ object LogBus {
         "HevTunCore", "ZepTunCore", "tun" -> LogSource.Tun
         "MHR", "AppsScript", "MasterHttpRelay" -> LogSource.Mhr
         "MITM", "MitmCa", "MitmDomainFronting" -> LogSource.Mitm
+        // Own source, not App: append("I/NetMerge: stage=...") used
+        // to render as "I/App: stage=..." (tag eaten by the legacy
+        // parser), so exported logs showed zero NetMerge lines.
+        "NetMerge" -> LogSource.NetMerge
         else -> LogSource.App
     }
 
@@ -85,7 +89,7 @@ object LogBus {
                 // App/error entries ahead of the tail.
                 val tail = merged.subList(merged.size - CAPACITY, merged.size)
                 val protected = merged.dropLast(CAPACITY)
-                    .filter { it.source == LogSource.App || it.source == LogSource.Mhr || it.source == LogSource.Mitm || it.level == 'E' }
+                    .filter { it.source == LogSource.App || it.source == LogSource.NetMerge || it.source == LogSource.Mhr || it.source == LogSource.Mitm || it.level == 'E' }
                     .takeLast(500)
                 protected + tail
             } else merged
@@ -157,6 +161,25 @@ object LogBus {
     }
 
     private fun pad(v: Long): String = v.toString().padStart(2, '0')
+
+    /**
+     * Entries for copy/share export. A selected source tab used to
+     * export ONLY that source, and the log sheet defaults to the
+     * session core (Xray) — so shared logs contained no App or
+     * NetMerge lines at all, exactly the lines that explain why a
+     * start/merge did what it did (v18 verdict). Export therefore
+     * always carries App + NetMerge alongside the selected source,
+     * interleaved in time order; a search query still filters all.
+     */
+    fun exportEntries(selected: LogSource?, query: String = ""): List<LogEntry> {
+        val needle = query.trim()
+        return _entries.value.filter { e ->
+            (selected == null || e.source == selected ||
+                e.source == LogSource.App || e.source == LogSource.NetMerge) &&
+                (needle.isEmpty() || e.text.contains(needle, ignoreCase = true) ||
+                    e.source.name.contains(needle, ignoreCase = true))
+        }
+    }
 
     fun snapshot(): String = _entries.value.joinToString("\n") { render(it) }
 

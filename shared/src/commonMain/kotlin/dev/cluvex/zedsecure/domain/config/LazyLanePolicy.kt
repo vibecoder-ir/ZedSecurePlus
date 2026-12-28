@@ -33,6 +33,44 @@ object LazyLanePolicy {
 
     enum class LaneState { Eager, Waiting, Starting, Running, Stopped, Failed }
 
+    /** Why a lane is in its state, shown under the status line so
+     *  "waiting" is never a dead end: the user can see whether the
+     *  app simply was not opened yet, usage access is missing (so
+     *  only a first flow / manual start can trigger), the engine is
+     *  starting, or it failed / timed out (tap to retry). */
+    enum class LaneReason {
+        None, AppNotOpened, NoUsageAccess, Starting, StartFailed,
+        StartTimeout, IdleStopped, ManualStop, Running, Eager,
+    }
+
+    /** A Starting lane whose engine callback never arrived (hung
+     *  start, dead controller) becomes Failed after this instead of
+     *  "starting" forever. Generous: an Aether scan can legitimately
+     *  take up to ~390s (AetherProfile.readyBudgetMs); a late success
+     *  callback still flips Failed -> Running. */
+    const val START_TIMEOUT_MS = 420_000L
+
+    fun startTimedOut(state: LaneState, sinceMs: Long, nowMs: Long): Boolean =
+        state == LaneState.Starting && sinceMs > 0 && nowMs - sinceMs >= START_TIMEOUT_MS
+
+    /** Reason for a lane that has not been triggered yet. */
+    fun waitingReason(usageAccessGranted: Boolean): LaneReason =
+        if (usageAccessGranted) LaneReason.AppNotOpened else LaneReason.NoUsageAccess
+
+    private val MAQUE_TYPO = Regex("(?i)\\bMAQUE\\b")
+
+    /** Stored profile names can carry the "MAQUE" typo (v19 A54
+     *  screenshot: "Lane engine: MAQUE TCP · waiting"); the protocol
+     *  is MASQUE. Fix it at display time everywhere a profile name is
+     *  shown in per-app UI, preserving the typed casing style. */
+    fun fixMasqueTypo(name: String): String = MAQUE_TYPO.replace(name) { m ->
+        when {
+            m.value.all { it.isUpperCase() } -> "MASQUE"
+            m.value.first().isUpperCase() -> "Masque"
+            else -> "masque"
+        }
+    }
+
     /** Only engine lanes can be lazy; link/custom lanes ride the
      *  Xray front and are always "running". */
     fun isLazyLane(lazyEnabled: Boolean, isEngineLane: Boolean): Boolean =

@@ -103,6 +103,13 @@ class ZedVpnService : VpnService() {
     private val lazyLaneStates =
         java.util.concurrent.ConcurrentHashMap<String, dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState>()
     private val lazyLaneLastSeen = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val lazyLaneSince = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val lazyLaneReasons =
+        java.util.concurrent.ConcurrentHashMap<String, dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason>()
+    private val lazyLaneWarnedNoEngine =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private var lazyLaneCommandHandler:
+        dev.cluvex.zedsecure.core.PerAppLaneState.CommandHandler? = null
     private var lazyLaneJob: Job? = null
     @Volatile private var lazyForegroundPackage: String = ""
     private var crossOuterKind: String? = null
@@ -665,16 +672,32 @@ class ZedVpnService : VpnService() {
                 applyAppRules(settings)
                 }
 
-                // TUN DNS is always Cloudflare for Families, family
-                // only — user vpnDns/remoteDns servers after it would
-                // still be queried by the system resolver and resolve
-                // around the adult block. Port-53 flows are routed
-                // into the core (Xray localDns rule / engine-front
-                // DNS rule -> family DoH) when local DNS is on; when
-                // it is off they exit through the tunnel to these
-                // same family resolvers over plain DNS.
-                dev.cluvex.zedsecure.domain.config.AdultBlock.FAMILY_DNS_IPS
-                    .forEach { runCatching { addDnsServer(it) } }
+                // TUN DNS: Serverless/MITM Xray mains keep upstream
+                // clean handling verbatim — the config's own DNS
+                // servers (or the user's vpnDns when local DNS is
+                // off) — because its own resolver/repack chain is
+                // part of how it works and nothing hijacks port 53
+                // for it any more. Every other main: always normal
+                // Cloudflare (1.1.1.1 / 1.0.0.1) only. Adult
+                // filtering is the routing rule, never DNS.
+                val serverlessMain = kind == VpnManager.KIND_XRAY &&
+                    dev.cluvex.zedsecure.domain.config.CustomConfig
+                        .isMitmOrServerless(configJson)
+                if (serverlessMain) {
+                    LogBus.append(
+                        "I/TunDns: stage=tun-dns upstream-own-dns (serverless/MITM main)",
+                    )
+                    val vpnDns = if (settings.localDnsEnabled) emptyList()
+                    else vpnDnsServers(settings.vpnDns, settings.enableIpv6)
+                    if (vpnDns.isNotEmpty()) {
+                        vpnDns.forEach { runCatching { addDnsServer(it) } }
+                    } else {
+                        addDnsServersFrom(configJson)
+                    }
+                } else {
+                    dev.cluvex.zedsecure.domain.config.AdultBlock.CLOUDFLARE_DNS_IPS
+                        .forEach { runCatching { addDnsServer(it) } }
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) setMetered(false)
             }.establish()
         } catch (e: Exception) {
@@ -840,6 +863,38 @@ class ZedVpnService : VpnService() {
         }
         LogBus.append("W/NetMerge: stage=start core swap config could not be re-wired; balancer idle")
         return configJson
+    }
+
+    /** Upstream clean TUN-DNS helpers, restored for Serverless/MITM
+     *  mains only (see the Builder block in startTunnel). */
+    private fun vpnDnsServers(value: String, ipv6: Boolean): List<String> =
+        value.split(',', ' ', '\n', ';')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && XrayJsonBuilder.isIpLiteral(it) }
+            .filter { ipv6 || !it.contains(':') }
+            .distinct()
+
+    private fun VpnService.Builder.addDnsServersFrom(configJson: String) {
+        var added = false
+        runCatching {
+            val dns = JSONObject(configJson).optJSONObject("dns") ?: return@runCatching
+            val servers = dns.optJSONArray("servers") ?: return@runCatching
+            for (i in 0 until servers.length()) {
+                val entry = servers.opt(i)
+                val addr = when (entry) {
+                    is String -> entry
+                    is JSONObject -> entry.optString("address").ifBlank { null }
+                    else -> null
+                }
+                if (addr != null && !addr.startsWith("http")) {
+                    runCatching { addDnsServer(addr); added = true }
+                }
+            }
+        }
+        if (!added) {
+            runCatching { addDnsServer("1.1.1.1") }
+            runCatching { addDnsServer("8.8.8.8") }
+        }
     }
 
     private fun startWsTunnel(configJson: String, socksPort: Int, descriptor: ParcelFileDescriptor, tunMtu: Int) {
@@ -1941,7 +1996,7 @@ class ZedVpnService : VpnService() {
         startAppsScriptEngine(outer = false, configJson = configJson) { port ->
             // TCP only (tunnel ops / HTTP fetch): the routing front
             // blocks UDP instead of leaking it around Google.
-            LogBus.append("I/MHR: stage=bridge socksPort=$port tcp-only udp=blocked dns=plain-via-front (no family/853)")
+            LogBus.append("I/MHR: stage=bridge socksPort=$port tcp-only udp=blocked dns=plain-via-front (no dot853)")
             bridgeEngine(descriptor, port, tunMtu, udp = false)
         }
     }
@@ -3361,7 +3416,11 @@ class ZedVpnService : VpnService() {
                     "(assigned apps stay blocked on their lane, main VPN unaffected)",
             )
             lazyLaneEngines.firstOrNull { it.kind == laneKind }?.let {
-                setLazyLaneState(it, dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Failed)
+                setLazyLaneState(
+                    it,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Failed,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason.StartFailed,
+                )
             }
             onReady(-1)
         } else {
@@ -3373,10 +3432,25 @@ class ZedVpnService : VpnService() {
     private fun setLazyLaneState(
         engine: StartPlanner.LaneEngine,
         state: dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState,
+        reason: dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason =
+            dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason.None,
+        quiet: Boolean = false,
     ) {
+        val now = System.currentTimeMillis()
+        // Only a real state change restarts the since clock (the
+        // Starting timeout measures from entering Starting); a
+        // reason-only refresh keeps it.
+        if (lazyLaneStates[engine.profileId] != state) lazyLaneSince[engine.profileId] = now
         lazyLaneStates[engine.profileId] = state
-        dev.cluvex.zedsecure.core.PerAppLaneState.set(engine.profileId, state)
-        LogBus.append("I/PerApp: lane ${engine.kind} (${engine.profileId}) -> $state")
+        lazyLaneReasons[engine.profileId] = reason
+        dev.cluvex.zedsecure.core.PerAppLaneState.set(
+            engine.profileId, state, reason, lazyLaneSince[engine.profileId] ?: now,
+        )
+        if (!quiet) {
+            LogBus.append(
+                "I/PerApp: lane ${engine.kind} (${engine.profileId}) -> $state ($reason)",
+            )
+        }
     }
 
     /**
@@ -3400,16 +3474,22 @@ class ZedVpnService : VpnService() {
             .settingsRepository.settings.value
         if (settings.perAppLazyLaneEngines) {
             lazyLaneEngines = engines
+            val usageAccess = hasUsageAccess()
             engines.forEach {
                 setLazyLaneState(
                     it,
                     dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Waiting,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy
+                        .waitingReason(usageAccess),
                 )
             }
             LogBus.append(
                 "I/PerApp: lazy lane engines registered: " +
                     engines.joinToString { it.kind + "@" + it.port } +
-                    " (start on first use, stop after ~3min idle)",
+                    " (waiting: " +
+                    (if (usageAccess) "assigned app not opened yet"
+                    else "no usage access, first flow or manual Start triggers") +
+                    "; stop after ~3min idle)",
             )
             startLazyLaneWatcher()
             then()
@@ -3445,6 +3525,8 @@ class ZedVpnService : VpnService() {
                 dev.cluvex.zedsecure.core.PerAppLaneState.set(
                     first.profileId,
                     dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Eager,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason.Eager,
+                    System.currentTimeMillis(),
                 )
                 startLaneEnginesEager(engines.drop(1), then)
             }
@@ -3459,6 +3541,7 @@ class ZedVpnService : VpnService() {
         setLazyLaneState(
             engine,
             dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Starting,
+            dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason.Starting,
         )
         lazyLaneLastSeen[engine.profileId] = System.currentTimeMillis()
         LogBus.append("I/PerApp: lazy lane ${engine.kind} starting ($trigger)")
@@ -3472,6 +3555,7 @@ class ZedVpnService : VpnService() {
                 setLazyLaneState(
                     engine,
                     dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Running,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason.Running,
                 )
             } else {
                 LogBus.append(
@@ -3480,6 +3564,7 @@ class ZedVpnService : VpnService() {
                 setLazyLaneState(
                     engine,
                     dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Failed,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason.StartFailed,
                 )
             }
         }
@@ -3488,12 +3573,17 @@ class ZedVpnService : VpnService() {
     /** Stop one lazy lane engine after idle. Main/other lanes and
      *  link lanes are untouched; assigned apps fail closed until
      *  the next trigger restarts it. */
-    private fun stopLazyLaneEngine(engine: StartPlanner.LaneEngine) {
+    private fun stopLazyLaneEngine(
+        engine: StartPlanner.LaneEngine,
+        reason: dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason =
+            dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason.IdleStopped,
+    ) {
         setLazyLaneState(
             engine,
             dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Stopped,
+            reason,
         )
-        LogBus.append("I/PerApp: lazy lane ${engine.kind} idle ~3min, stopping")
+        LogBus.append("I/PerApp: lazy lane ${engine.kind} stopping ($reason)")
         when (engine.kind) {
             VpnManager.KIND_AETHER -> { outerAether?.stop(); outerAether = null }
             VpnManager.KIND_LANTERN -> { outerLantern?.stop(); outerLantern = null }
@@ -3519,6 +3609,69 @@ class ZedVpnService : VpnService() {
      *    way, the first flow(s) just wait/fail until the engine is up.
      */
     private fun startLazyLaneWatcher() {
+        // Manual control from the per-app screen: Start/Stop on the
+        // status line, and the on-demand toggle applied live (OFF
+        // starts every waiting engine now instead of only taking
+        // effect on reconnect).
+        val handler = object :
+            dev.cluvex.zedsecure.core.PerAppLaneState.CommandHandler {
+            override fun toggleLane(profileId: String): Boolean {
+                val engine = lazyLaneEngines.firstOrNull { it.profileId == profileId }
+                    ?: run {
+                        LogBus.append("W/PerApp: manual lane toggle for unknown lane $profileId")
+                        return false
+                    }
+                val state = lazyLaneStates[engine.profileId]
+                    ?: dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Waiting
+                return when {
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.shouldStart(state) -> {
+                        startLazyLaneEngine(engine, "manual start from per-app screen")
+                        true
+                    }
+                    state == dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Running -> {
+                        stopLazyLaneEngine(
+                            engine,
+                            dev.cluvex.zedsecure.domain.config.LazyLanePolicy
+                                .LaneReason.ManualStop,
+                        )
+                        true
+                    }
+                    else -> {
+                        LogBus.append(
+                            "I/PerApp: manual lane toggle ignored, ${engine.kind} is $state",
+                        )
+                        false
+                    }
+                }
+            }
+
+            override fun setLazyEnabled(enabled: Boolean): Boolean {
+                if (lazyLaneEngines.isEmpty()) return false
+                if (!enabled) {
+                    LogBus.append(
+                        "I/PerApp: on-demand toggled OFF live; starting all waiting lane engines",
+                    )
+                    lazyLaneEngines.forEach { engine ->
+                        val state = lazyLaneStates[engine.profileId]
+                            ?: dev.cluvex.zedsecure.domain.config.LazyLanePolicy
+                                .LaneState.Waiting
+                        if (dev.cluvex.zedsecure.domain.config.LazyLanePolicy
+                                .shouldStart(state)
+                        ) {
+                            startLazyLaneEngine(engine, "on-demand toggled off")
+                        }
+                    }
+                } else {
+                    LogBus.append(
+                        "I/PerApp: on-demand toggled ON live; running lanes stop " +
+                            "after ~3min idle, waiting lanes start on first use",
+                    )
+                }
+                return true
+            }
+        }
+        lazyLaneCommandHandler = handler
+        dev.cluvex.zedsecure.core.PerAppLaneState.commandHandler = handler
         SingBoxEngine.connectionListener = { app, outbound ->
             val now = System.currentTimeMillis()
             perAppLanes.forEach { lane ->
@@ -3528,7 +3681,16 @@ class ZedVpnService : VpnService() {
                     return@forEach
                 }
                 val engine = lazyLaneEngines.firstOrNull { it.profileId == lane.profileId }
-                    ?: return@forEach
+                if (engine == null) {
+                    // Link/custom lanes legitimately have no engine;
+                    // warn once per profile, never per flow.
+                    if (!lazyLaneWarnedNoEngine.add(lane.profileId)) return@forEach
+                    LogBus.append(
+                        "W/PerApp: flow for lane ${lane.profileId} (app=$app " +
+                            "outbound=$outbound) but no lazy engine registered",
+                    )
+                    return@forEach
+                }
                 lazyLaneLastSeen[engine.profileId] = now
                 startLazyLaneEngine(engine, "first flow from $app")
             }
@@ -3540,15 +3702,17 @@ class ZedVpnService : VpnService() {
             while (isActive) {
                 delay(LAZY_LANE_POLL_MS)
                 if (lazyLaneEngines.isEmpty()) break
-                val foreground = foregroundPackage()
-                if (foreground == null && !usageLogged) {
+                val usageAccess = hasUsageAccess()
+                if (!usageAccess && !usageLogged) {
                     usageLogged = true
                     LogBus.append(
                         "I/PerApp: usage access not granted; lazy lanes start on " +
-                            "first flow instead of app open (grant usage access in " +
-                            "Android settings for earlier start)",
+                            "first flow or manual Start instead of app open (grant " +
+                            "usage access in Android settings for earlier start)",
                     )
                 }
+                if (usageAccess) usageLogged = false
+                val foreground = if (usageAccess) foregroundPackage() else null
                 if (foreground != null) lazyForegroundPackage = foreground
                 val now = System.currentTimeMillis()
                 lazyLaneEngines.forEach { engine ->
@@ -3561,7 +3725,44 @@ class ZedVpnService : VpnService() {
                     }
                     val state = lazyLaneStates[engine.profileId]
                         ?: dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Waiting
-                    if (dev.cluvex.zedsecure.domain.config.LazyLanePolicy.shouldStop(
+                    // Waiting reason tracks live usage-access state, so
+                    // granting/revoking it updates the screen instead of
+                    // leaving a stale explanation.
+                    if (state == dev.cluvex.zedsecure.domain.config.LazyLanePolicy
+                            .LaneState.Waiting
+                    ) {
+                        val reason = dev.cluvex.zedsecure.domain.config.LazyLanePolicy
+                            .waitingReason(usageAccess)
+                        if (lazyLaneReasons[engine.profileId] != reason) {
+                            setLazyLaneState(engine, state, reason)
+                        }
+                    }
+                    // Never "starting" forever: a hung engine start
+                    // becomes Failed with a retry affordance.
+                    if (dev.cluvex.zedsecure.domain.config.LazyLanePolicy.startTimedOut(
+                            state, lazyLaneSince[engine.profileId] ?: 0L, now,
+                        )
+                    ) {
+                        LogBus.append(
+                            "E/PerApp: lazy lane ${engine.kind} start timed out after " +
+                                "${dev.cluvex.zedsecure.domain.config.LazyLanePolicy.START_TIMEOUT_MS / 1000}s; " +
+                                "marking failed (tap Retry, assigned apps stay blocked)",
+                        )
+                        setLazyLaneState(
+                            engine,
+                            dev.cluvex.zedsecure.domain.config.LazyLanePolicy
+                                .LaneState.Failed,
+                            dev.cluvex.zedsecure.domain.config.LazyLanePolicy
+                                .LaneReason.StartTimeout,
+                        )
+                    }
+                    // Idle-stop only while on-demand is still ON:
+                    // toggling it OFF live started these engines
+                    // eagerly, they must not be stopped 3min later.
+                    val lazyStillOn = (application as dev.cluvex.zedsecure.ZedSecureApp)
+                        .container.settingsRepository.settings.value.perAppLazyLaneEngines
+                    if (lazyStillOn &&
+                        dev.cluvex.zedsecure.domain.config.LazyLanePolicy.shouldStop(
                             state,
                             lazyLaneLastSeen[engine.profileId] ?: 0L,
                             now,
@@ -3580,16 +3781,26 @@ class ZedVpnService : VpnService() {
         lazyLaneJob = null
         SingBoxEngine.connectionListener = null
         SingBoxEngine.watchConnectionsForLazy(false)
+        if (dev.cluvex.zedsecure.core.PerAppLaneState.commandHandler ===
+            lazyLaneCommandHandler
+        ) {
+            dev.cluvex.zedsecure.core.PerAppLaneState.commandHandler = null
+        }
+        lazyLaneCommandHandler = null
         lazyLaneEngines = emptyList()
         lazyLaneStates.clear()
         lazyLaneLastSeen.clear()
+        lazyLaneSince.clear()
+        lazyLaneReasons.clear()
+        lazyLaneWarnedNoEngine.clear()
         dev.cluvex.zedsecure.core.PerAppLaneState.clear()
     }
 
-    /** Foreground package via UsageStats, or null without usage
-     *  access permission. */
-    private fun foregroundPackage(): String? {
-        val appOps = getSystemService(android.app.AppOpsManager::class.java) ?: return null
+    /** Usage-access permission, checked separately from the
+     *  foreground lookup so "no permission" and "no recent app" are
+     *  never conflated in the waiting reason / logs. */
+    private fun hasUsageAccess(): Boolean {
+        val appOps = getSystemService(android.app.AppOpsManager::class.java) ?: return false
         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             appOps.unsafeCheckOpNoThrow(
                 android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
@@ -3604,7 +3815,12 @@ class ZedVpnService : VpnService() {
                 packageName,
             )
         }
-        if (mode != android.app.AppOpsManager.MODE_ALLOWED) return null
+        return mode == android.app.AppOpsManager.MODE_ALLOWED
+    }
+
+    /** Foreground package via UsageStats; caller checked
+     *  [hasUsageAccess]. Null when no app resumed recently. */
+    private fun foregroundPackage(): String? {
         val usage = getSystemService(android.app.usage.UsageStatsManager::class.java)
             ?: return null
         val now = System.currentTimeMillis()

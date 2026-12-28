@@ -22,8 +22,8 @@ import kotlinx.serialization.json.putJsonObject
  * state:
  *  - VPN off: ZedVpnService runs blocklist-only mode — a local TUN
  *    whose sing-box front rejects the listed domains/IPs (DNS is
- *    hijacked into family DoH so listed names never resolve) and
- *    sends everything else direct.
+ *    hijacked into normal Cloudflare DoH; the reject rules, not
+ *    DNS, do the blocking) and sends everything else direct.
  *  - VPN on: the blocklist-only TUN stops first, then the main
  *    tunnel starts with these block rules merged ahead of lane/user
  *    rules (Xray assemble/raw, sing-box front/main). OpenConnect /
@@ -204,8 +204,9 @@ object DomainKillSwitch {
 
     /**
      * Blocklist-only sing-box config for when the main VPN is off:
-     * TUN, DNS hijacked into family DoH (direct detour, pinned IP +
-     * TLS server_name), adult reject, kill-switch reject, everything
+     * TUN, DNS hijacked into normal Cloudflare DoH (direct detour,
+     * pinned IP + TLS server_name), adult reject, kill-switch
+     * reject, everything
      * else direct. This is a real local firewall TUN — Android shows
      * the VPN icon and it costs some battery; the UI says so.
      */
@@ -214,7 +215,7 @@ object DomainKillSwitch {
             putJsonObject("log") { put("level", "info") }
             putJsonObject("dns") {
                 putJsonArray("servers") {
-                    SingBoxConfigs.familyDnsServers(detour = "direct").forEach { add(it) }
+                    SingBoxConfigs.cloudflareDnsServers(detour = "direct").forEach { add(it) }
                 }
                 put("final", AdultBlock.SINGBOX_DNS_TAG)
                 if (!ipv6) put("strategy", "ipv4_only")

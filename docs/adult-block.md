@@ -1,8 +1,15 @@
-# Adult block — absolute, always on
+# Adult block — absolute, always on, routing-only
 
 There is **no toggle**. No setting, ruleset switch, profile field or raw
-config can disable it; every builder injects it unconditionally
-(`domain/config/AdultBlock.kt` is the single source of the lists).
+config can disable it; every builder with a routing layer injects it
+unconditionally (`domain/config/AdultBlock.kt` is the single source of
+the lists).
+
+**There is no filtering-DNS layer.** Adult blocking is done only by
+routing geosite/keyword/regex/suffix reject rules. Where a builder
+forces a resolver at all, it forces the normal, unfiltered Cloudflare
+DoH (`https://cloudflare-dns.com/dns-query`, pinned to 1.1.1.1/1.0.0.1)
+or keeps the config's own DNS (Serverless/MITM raw).
 
 ## Layers (fail-closed, each works without the others)
 
@@ -14,50 +21,54 @@ config can disable it; every builder injects it unconditionally
    token, so `essex`, `sextant`, `peacock`, `cocktail`, `adultswim`,
    `analysis` pass. Unambiguous substrings (`porn`, `hentai`, `xxx`,
    known tube-site names) are plain keywords. Adult TLDs
-   (`.xxx/.adult/.porn/.sex`) are covered.
-3. Cloudflare for Families DoH (`family.cloudflare-dns.com`, pinned to
-   1.1.1.3/1.0.0.3) forced for **every** resolver the app controls:
-   remote/direct/per-server DNS settings are ignored in
-   `XrayJsonBuilder.dns()`, raw-JSON `dns.servers` addresses are
-   rewritten, sing-box `dns.servers`/`final`/`domain_resolver` are
-   replaced, DoH-only profiles and engine fronts ignore their chosen
-   resolver, `DnsGuard` lookups use family DoH only.
+   (`.xxx/.adult/.porn/.sex`) are covered (sing-box suffixes).
+
+## Resolver behaviour (not a filter)
+
+- `XrayJsonBuilder.dns()` ignores remote/direct/per-server DNS settings
+  and pins normal Cloudflare DoH; raw-JSON `dns.servers` addresses are
+  rewritten to it by `forceCloudflareDns`; sing-box
+  `dns.servers`/`final`/`domain_resolver` are replaced by
+  `SingBoxConfigs.cloudflareDnsServers` (https to 1.1.1.1 with
+  `tls.server_name = cloudflare-dns.com`, plus a plain-UDP bootstrap
+  to 1.1.1.1); DoH-only profiles and engine fronts ignore their chosen
+  resolver; `DnsGuard` lookups use normal Cloudflare DoH only.
+- Serverless/MITM raw configs keep their own DNS verbatim (forcing a
+  resolver into them killed DNS on the A54); only adult `dns.hosts`
+  pins are stripped.
+- TUN `addDnsServer` slots (`ZedVpnService`, OpenConnect) get only
+  `AdultBlock.CLOUDFLARE_DNS_IPS` (1.1.1.1/1.0.0.1).
 
 ## Coverage by path
 
-| Path | Block rule | Family DNS |
+| Path | Block rule | Resolver |
 |---|---|---|
-| Xray links/chains/autoselect/sing-box fragments (SingBoxConvert)/IKEv2-on-sing-box/WsTunnel | first routing rule in `assemble()`, ahead of per-app lanes, user rulesets, direct/bypass-Iran, egress | `dns()` forced |
-| Per-app lanes | Xray first rule (before lane `inboundTag` rules) + reject in `PerAppFront` before package lanes | lane Xray DNS + front DNS family |
-| Raw JSON / Serverless (normalizeRawJson) | prepended first, own `zed-adult-block` blackhole, sniffing forced on local inbounds | servers rewritten, port-53 hijack into DNS module, DNS-module routed via proxy |
-| Native sing-box config | reject after guard/sniff/hijack-dns prelude in `SingBoxConfigs.applyAdultBlock` (prepare device/desktop + `guardForDevice`, idempotent) | family DoH (+ family-IP bootstrap), detour preserved |
-| Aether/Psiphon/Lantern/Geph/Tor/SSH/Firefox/DnsTunnel/MasterDns/Rakhsh | inherit via `buildEngineFront` → `assemble()`; Aether egress inbound sniffed, block rule ahead of egress rule | engine-front DNS forced family |
-| DoH-only profile | `assemble()` first rule (direct egress still blocked) | chosen DoH overridden by family |
-| OpenConnect (own TUN, no routing layer) | — DNS only | TUN DNS forced to 1.1.1.3/1.0.0.3, gateway/fallback ignored |
-| System IKEv2 (strongSwan) | — | **not forceable**: `Ikev2VpnProfile` has no DNS override; server-assigned DNS is used. IKEv2-on-sing-box is fully covered. |
+| Xray links/chains/autoselect/sing-box fragments (SingBoxConvert)/IKEv2-on-sing-box/WsTunnel | first routing rule in `assemble()`, ahead of per-app lanes, user rulesets, direct/bypass-Iran, egress | `dns()` forced to normal Cloudflare DoH |
+| Per-app lanes | Xray first rule (before lane `inboundTag` rules) + reject in `PerAppFront` before package lanes | lane Xray DNS + front DNS, normal Cloudflare |
+| Raw JSON (normalizeRawJson) | prepended first, own `zed-adult-block` blackhole, sniffing forced on local inbounds | servers rewritten to normal Cloudflare DoH, port-53 hijack into DNS module |
+| Serverless/MITM raw | prepended first, own blackhole, sniffing forced | config's own DNS kept; adult host pins stripped |
+| Native sing-box config | reject after guard/sniff/hijack-dns prelude in `SingBoxConfigs.applyAdultBlock` (prepare device/desktop + `guardForDevice`, idempotent) | normal Cloudflare DoH (+ 1.1.1.1 bootstrap), detour preserved |
+| Aether/Psiphon/Lantern/Geph/Tor/SSH/Firefox/DnsTunnel/MasterDns/Rakhsh | inherit via `buildEngineFront` → `assemble()`; Aether egress inbound sniffed, block rule ahead of egress rule | engine-front DNS forced to normal Cloudflare |
+| DoH-only profile | `assemble()` first rule (direct egress still blocked) | chosen DoH overridden by normal Cloudflare |
+| Domain kill switch (blocklist-only) | adult reject + kill-switch reject in the local TUN front | DNS hijacked into normal Cloudflare DoH, direct detour |
+| OpenConnect (own TUN, no routing layer) | — **no adult rule can run on this path** | TUN DNS forced to 1.1.1.1/1.0.0.1, gateway/fallback ignored |
+| System IKEv2 (strongSwan) | — no routing layer; `StartPlanner` forces the sing-box form (adult reject) or fails closed | sing-box form: normal Cloudflare DoH |
 
-## Known limits / follow-ups
+## Known limits
 
-- **TUN DNS servers in `ZedVpnService`** (not touched here — another
-  worker owns that file): when local DNS is off, the user `vpnDns` is
-  added to the TUN and those queries bypass the Xray DNS module; the
-  non-Xray branch adds 8.8.8.8/1.1.1.1 or custom primaries (mitigated:
-  engine fronts hijack port 53 into family DoH). To close fully, that
-  file should add only `AdultBlock.FAMILY_DNS_IPS` (1.1.1.3/1.0.0.3),
-  including the `addDnsServersFrom` fallback.
+- OpenConnect has no domain-routing layer, so with normal DNS the
+  adult block does not apply there. This is stated in its log line,
+  not hidden.
 - Aether ECH lookup DNS (`AetherProfile` echDns, default
   `udp://1.1.1.1`) and Firefox account-engine internals are not user
-  traffic and were left to their owners; user traffic behind them
-  still passes the engine front.
+  traffic; user traffic behind them still passes the engine front.
 - IP-literal connections and in-app DoH to a hard-coded resolver carry
-  no domain to match; family DNS does not see them. Sniffing catches
-  TLS/HTTP/QUIC SNI where present (ECH hides SNI).
-- Domestic/LAN/endpoint names now resolve via family DoH over the
-  direct outbound (split tags preserved). If `family.cloudflare-dns.com`
-  is unreachable direct, those lookups fail closed (`skipFallback`)
-  instead of falling back to an unfiltered resolver.
+  no domain to match. Sniffing catches TLS/HTTP/QUIC SNI where present
+  (ECH hides SNI).
+- Domestic/LAN/endpoint names resolve via normal Cloudflare DoH over
+  the direct outbound (split tags preserved, `skipFallback`).
 - sing-box has no geosite layer (no remote rule-set download by
-  design); keyword/regex/suffix + family DoH carry it.
+  design); keyword/regex/suffix reject carries it.
 - Proxy-only mode: apps using the SOCKS inbound directly still hit the
   first routing rule; their DNS is resolved by the proxy server unless
   local DNS hijack applies.

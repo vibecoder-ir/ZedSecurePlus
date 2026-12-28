@@ -250,17 +250,29 @@ object NetMergeController {
         e.validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
-    /** Networks eligible for a pick: present, and validated when
-     *  at least one validated network exists (a cellular network
-     *  without internet must not eat connections). */
-    private fun eligible(): List<NetEntry> {
-        val present = entries.filter { it.present }
-        val validated = present.filter { it.validated }
-        return validated.ifEmpty { present }
+    /**
+     * Networks eligible for a pick: every PRESENT network. v18
+     * excluded present-but-unvalidated networks whenever another
+     * network was validated, which is exactly how the card showed
+     * "Wi-Fi 0% / mobile 100%" with both icons up (Android often
+     * leaves the non-default network unvalidated). An unvalidated
+     * network now stays eligible at the minimum share (see
+     * [effectiveKbps] + NetMergeWeights.MIN_SHARE_PERCENT) and TCP
+     * failover covers a genuinely dead one; UDP, which has no
+     * failover, still prefers validated networks in [pickOrder].
+     */
+    private fun eligible(): List<NetEntry> = entries.filter { it.present }
+
+    /** Bandwidth used for weighting: an unvalidated network beside
+     *  a validated one counts as unknown (floor/minimum share),
+     *  not at its theoretical link estimate. */
+    private fun effectiveKbps(list: List<NetEntry>): List<Int> {
+        val anyValidated = list.any { it.validated }
+        return list.map { if (anyValidated && !it.validated) 0 else it.downKbps }
     }
 
     private fun sharesOf(list: List<NetEntry>): List<Int> =
-        NetMergeWeights.shares(list.map { it.downKbps }, splitEvenly)
+        NetMergeWeights.shares(effectiveKbps(list), splitEvenly)
 
     private fun logNetworks(why: String) {
         val list = eligible()
@@ -275,9 +287,13 @@ object NetMergeController {
     }
 
     private fun logStats(final: Boolean = false) {
-        val detail = entries.joinToString(" ") { e ->
-            "${e.kind}[picks=${e.picks.get()} up=${e.bytesUp.get()} down=${e.bytesDown.get()}]"
-        }
+        val measured = NetMergeWeights.measuredShares(
+            entries.map { it.bytesUp.get() + it.bytesDown.get() },
+        )
+        val detail = entries.mapIndexed { i, e ->
+            "${e.kind}[picks=${e.picks.get()} up=${e.bytesUp.get()} down=${e.bytesDown.get()} " +
+                "measuredShare=${measured[i]}%]"
+        }.joinToString(" ")
         LogBus.append("I/NetMerge: stage=stats${if (final) " final" else ""} $detail")
     }
 
@@ -285,6 +301,9 @@ object NetMergeController {
         if (!running.get()) return
         val list = eligible()
         val shares = sharesOf(list)
+        val measured = NetMergeWeights.measuredShares(
+            entries.map { it.bytesUp.get() + it.bytesDown.get() },
+        )
         fun net(kind: String): NetMergeState.Net {
             val e = entry(kind)
             val idx = list.indexOf(e)
@@ -297,6 +316,7 @@ object NetMergeController {
                 picks = e.picks.get(),
                 bytesUp = e.bytesUp.get(),
                 bytesDown = e.bytesDown.get(),
+                measuredSharePercent = measured[entries.indexOf(e)],
             )
         }
         NetMergeState.publish(
@@ -312,10 +332,17 @@ object NetMergeController {
 
     /** Pick order for one connection: weighted first choice, then
      *  the rest as failover so a dead network cannot kill the dial. */
-    private fun pickOrder(): List<NetEntry> {
-        val list = eligible()
+    private fun pickOrder(udp: Boolean = false): List<NetEntry> {
+        var list = eligible()
         if (list.isEmpty()) return emptyList()
-        val first = NetMergeWeights.pick(list.map { it.downKbps }, splitEvenly, Random.nextDouble())
+        if (udp) {
+            // UDP ASSOCIATE has no failover: a flow pinned to a
+            // dead unvalidated network blackholes, so UDP picks
+            // only among validated networks when any exist.
+            val validated = list.filter { it.validated }
+            if (validated.isNotEmpty()) list = validated
+        }
+        val first = NetMergeWeights.pick(effectiveKbps(list), splitEvenly, Random.nextDouble())
         return listOf(list[first]) + list.filterIndexed { i, _ -> i != first }
     }
 
@@ -443,17 +470,42 @@ object NetMergeController {
         runCatching { reply(clientOut, 5) } // connection refused
     }
 
+    // host@network -> (address, atMs). UDP ASSOCIATE resolves per
+    // datagram; without a cache every packet paid a DNS lookup on
+    // the pinned network, and a dead network's resolver could hang
+    // the relay thread indefinitely (getAllByName has no timeout).
+    private val resolveCache = ConcurrentHashMap<String, Pair<InetAddress, Long>>()
+
     private fun resolveOn(network: Network, host: String): InetAddress {
         // IP literal: no DNS needed.
         runCatching {
             val literal = InetAddress.getByName(host)
             if (literal.hostAddress == host || host.contains(':')) return literal
         }
-        val all = network.getAllByName(host)
-        // Prefer IPv4: many cellular/Wi-Fi combos have broken v6
-        // paths to the same host, and the config dial would have
-        // used v4 by default in most cases.
-        return all.firstOrNull { it is java.net.Inet4Address } ?: all.first()
+        val key = "$host@$network"
+        val now = System.currentTimeMillis()
+        resolveCache[key]?.let { (addr, at) ->
+            if (now - at < RESOLVE_CACHE_MS) return addr
+        }
+        // Resolve on the pinned physical network (its own DNS
+        // servers, outside the TUN): this is what breaks the
+        // DNS-module loop — the server host never resolves through
+        // the tunnel it is about to carry. Bounded wait so a dead
+        // network fails over instead of hanging the dial.
+        val future = pool.submit<InetAddress> {
+            val all = network.getAllByName(host)
+            // Prefer IPv4: many cellular/Wi-Fi combos have broken
+            // v6 paths to the same host.
+            all.firstOrNull { it is java.net.Inet4Address } ?: all.first()
+        }
+        val address = try {
+            future.get(RESOLVE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (e: Exception) {
+            future.cancel(true)
+            throw IOException("resolve $host on pinned network failed: ${e.cause?.message ?: e.message}")
+        }
+        resolveCache[key] = address to now
+        return address
     }
 
     private fun relay(client: Socket, clientIn: InputStream, clientOut: OutputStream, upstream: Socket, e: NetEntry) {
@@ -500,7 +552,7 @@ object NetMergeController {
      * are dropped, as most SOCKS servers do.
      */
     private fun udpAssociate(client: Socket, clientIn: InputStream, clientOut: OutputStream) {
-        val order = pickOrder()
+        val order = pickOrder(udp = true)
         if (order.isEmpty()) {
             LogBus.append("W/NetMerge: stage=pick no network up; refusing UDP ASSOCIATE")
             reply(clientOut, 3)
@@ -639,7 +691,9 @@ object NetMergeController {
         return out
     }
 
-    private const val CONNECT_TIMEOUT_MS = 10_000
+    private const val CONNECT_TIMEOUT_MS = 6_000
+    private const val RESOLVE_TIMEOUT_MS = 5_000L
+    private const val RESOLVE_CACHE_MS = 60_000L
     private const val BUFFER_BYTES = 32 * 1024
     private const val JOIN_TIMEOUT_MS = 2_000L
     private const val STATS_INTERVAL_MS = 15_000L
@@ -787,7 +841,18 @@ object NetMergeProbe {
             return
         }
         val now = System.currentTimeMillis()
-        for ((kind, network) in networks) {
+        // Probe networks in parallel: sequentially, two networks x
+        // three endpoints x 8s timeout could take ~48s, so the
+        // IP/ISP lines simply never appeared while the user looked.
+        val threads = networks.map { (kind, network) ->
+            Thread({ probeOne(kind, network, now, force) }, "zed-netmerge-probe-$kind")
+                .apply { isDaemon = true; start() }
+        }
+        threads.forEach { runCatching { it.join(PROBE_JOIN_MS) } }
+    }
+
+    private fun probeOne(kind: String, network: Network, now: Long, force: Boolean) {
+        run {
             val key = network.toString()
             val cached = cache[kind]
             if (!force && cached != null && cached.networkKey == key &&
@@ -797,7 +862,7 @@ object NetMergeProbe {
                     "I/NetMerge: stage=probe net=$kind cached ip=${cached.publicIp} isp=${cached.isp ?: "-"}",
                 )
                 publishProbe(kind, cached.publicIp, cached.isp, probing = false, failed = false)
-                continue
+                return
             }
             publishProbe(kind, null, null, probing = true, failed = false)
             val began = System.currentTimeMillis()
@@ -874,7 +939,8 @@ object NetMergeProbe {
     private fun httpsGetBound(network: Network, url: String): String {
         val uri = java.net.URI(url)
         val host = uri.host ?: throw IOException("bad probe url")
-        val path = uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/"
+        val path = (uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/") +
+            (uri.rawQuery?.let { "?$it" } ?: "")
         val addresses = network.getAllByName(host)
         val address = addresses.firstOrNull { it is java.net.Inet4Address }
             ?: addresses.firstOrNull()
@@ -936,10 +1002,13 @@ object NetMergeProbe {
 
     private const val PROBE_CACHE_MS = 5 * 60_000L
     private const val PROBE_TIMEOUT_MS = 8_000
+    private const val PROBE_JOIN_MS = 30_000L
     private val PROBE_ENDPOINTS = listOf(
         "https://ipwho.is/",
         "https://api.ip.sb/geoip",
         "https://ipapi.co/json/",
+        // IP-only last resort: an IP line without ISP beats no line.
+        "https://api64.ipify.org?format=json",
     )
 
     private fun publishIdle() {
@@ -948,11 +1017,17 @@ object NetMergeProbe {
         val cellular = seen["cellular"] ?: NetMergeState.Net("cellular")
         val ethernet = seen["ethernet"] ?: NetMergeState.Net("ethernet")
         val present = listOf(wifi, cellular, ethernet).filter { it.present }
-        val validated = present.filter { it.validated }
-        val eligible = validated.ifEmpty { present }
+        // Every present network previews a share (v18 excluded
+        // present-but-unvalidated ones -> "Wi-Fi 0% / mobile 100%"
+        // with both icons up). Unvalidated beside validated counts
+        // as unknown bandwidth = minimum share, same as the
+        // controller's pick weighting.
+        val eligible = present
+        val anyValidated = present.any { it.validated }
+        val effective = present.map { if (anyValidated && !it.validated) 0 else it.downKbps }
         // Idle share preview uses bandwidth weights; the even-split
         // setting applies at connect time and is shown on the card.
-        val shares = NetMergeWeights.shares(eligible.map { it.downKbps }, splitEvenly = false)
+        val shares = NetMergeWeights.shares(effective, splitEvenly = false)
         fun withShare(net: NetMergeState.Net): NetMergeState.Net {
             val idx = eligible.indexOfFirst { it.kind == net.kind }
             return if (idx >= 0) net.copy(sharePercent = shares[idx]) else net.copy(sharePercent = 0)

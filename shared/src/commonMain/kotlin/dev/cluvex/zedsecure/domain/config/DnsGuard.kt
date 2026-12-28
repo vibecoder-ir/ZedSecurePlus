@@ -6,11 +6,11 @@ import dev.cluvex.zedsecure.platform.DnsTransport
 import dev.cluvex.zedsecure.platform.dnsQuery
 
 object DnsGuard {
-    // Adult block (always on): endpoint lookups also go through
-    // Cloudflare for Families DoH only — an adult-named endpoint
-    // resolves to a poisoned 0.0.0.0 answer and is dropped by clean().
+    // Endpoint lookups go through normal Cloudflare DoH only.
+    // (Adult filtering is routing-only; poisoned/loopback answers
+    // are still dropped by clean().)
     private val RESOLVERS = listOf(
-        AdultBlock.FAMILY_DOH,
+        AdultBlock.CLOUDFLARE_DOH,
     )
 
     fun isPoisoned(ip: String): Boolean {

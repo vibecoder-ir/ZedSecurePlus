@@ -8,7 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** v17: mhrv-rs v1.9.38 settings + zed-mitm-ca rename. */
+/** v17: mhrv-rs v1.9.38 settings + CA names (canonical mycert.* since v20). */
 class RegressionV17Test {
     @Test fun mhrDefaultsMatchScreenshots() {
         val p = AppsScriptProfile(kind = AppsScriptProfile.KIND_MASTER_HTTP_RELAY).normalized()
@@ -65,18 +65,38 @@ class RegressionV17Test {
         )
         assertFalse(except.contains("3478"))
     }
-    @Test fun rawMitmConfigRewritesCertNames() {
+    @Test fun rawMitmConfigKeepsMycertNames() {
+        // patterniha/PattNG raw configs reference mycert.* — canonical
+        // again since v20, so they pass through (bare) unchanged.
         val raw = """{"inbounds":[{"tag":"mitm-in","protocol":"dokodemo-door","listen":"127.0.0.1","port":11666,"settings":{"address":"127.0.0.1","port":443,"network":"tcp"}}],
           "outbounds":[{"tag":"direct","protocol":"freedom","settings":{},"streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"certificateFile":"mycert.crt","keyFile":"mycert.key"}]}}}],
           "routing":{"rules":[{"type":"field","outboundTag":"direct"}]}}"""
         val out = dev.cluvex.zedsecure.domain.config.XrayJsonBuilder.normalizeRawJson(raw)
-        assertTrue(out.contains("zed-mitm-ca.crt")); assertTrue(out.contains("zed-mitm-ca.key"))
-        assertFalse(out.contains("mycert.crt")); assertFalse(out.contains("mycert.key"))
+        assertTrue(out.contains("mycert.crt")); assertTrue(out.contains("mycert.key"))
+        assertFalse(out.contains(MitmDomainFronting.LEGACY_CERT_FILE))
+        assertFalse(out.contains(MitmDomainFronting.LEGACY_KEY_FILE))
     }
-    @Test fun caRenamedWithLegacyCompat() {
-        assertEquals("zed-mitm-ca.crt", MitmDomainFronting.CERT_FILE)
-        assertEquals("zed-mitm-ca.key", MitmDomainFronting.KEY_FILE)
-        assertEquals("mycert.crt", MitmDomainFronting.LEGACY_CERT_FILE)
-        assertEquals("mycert.key", MitmDomainFronting.LEGACY_KEY_FILE)
+    @Test fun rawMitmConfigRewritesPreviousCaNames() {
+        // A config saved under the v17-v19 names: certificateFile/
+        // keyFile basenames (bare or pathed) become mycert.*.
+        val raw = """{"remarks":"saved-v19",
+          "inbounds":[{"tag":"mitm-in","protocol":"dokodemo-door","listen":"127.0.0.1","port":11666,"settings":{"address":"127.0.0.1","port":443,"network":"tcp"},
+            "streamSettings":{"security":"tls","tlsSettings":{"certificates":[{"certificateFile":"assets/zed-mitm-ca.crt","keyFile":"./zed-mitm-ca.key"}]}}}],
+          "outbounds":[{"tag":"direct","protocol":"freedom"}],
+          "routing":{"rules":[{"type":"field","outboundTag":"direct"}]}}"""
+        val out = dev.cluvex.zedsecure.domain.config.XrayJsonBuilder.normalizeRawJson(raw)
+        assertTrue(out.contains("\"certificateFile\": \"mycert.crt\"") ||
+            out.contains("\"certificateFile\":\"mycert.crt\""))
+        assertTrue(out.contains("\"keyFile\": \"mycert.key\"") ||
+            out.contains("\"keyFile\":\"mycert.key\""))
+        assertFalse(out.contains(MitmDomainFronting.LEGACY_CERT_FILE))
+        assertFalse(out.contains(MitmDomainFronting.LEGACY_KEY_FILE))
+    }
+    @Test fun caCanonicalMycertWithLegacyMigrationSource() {
+        assertEquals("mycert.crt", MitmDomainFronting.CERT_FILE)
+        assertEquals("mycert.key", MitmDomainFronting.KEY_FILE)
+        // Previous names survive only as the migration/rewrite source.
+        assertEquals("zed-mitm-ca.crt", MitmDomainFronting.LEGACY_CERT_FILE)
+        assertEquals("zed-mitm-ca.key", MitmDomainFronting.LEGACY_KEY_FILE)
     }
 }

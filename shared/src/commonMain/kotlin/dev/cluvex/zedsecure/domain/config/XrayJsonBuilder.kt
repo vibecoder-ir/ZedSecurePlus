@@ -115,10 +115,9 @@ object XrayJsonBuilder {
 
     private const val FAKEDNS_POOL = "198.18.0.0/15"
     private val KNOWN_DNS_HOSTS = mapOf(
-        // The forced family resolver: pinned so bootstrapping it never
-        // needs an unfiltered lookup of its own hostname.
-        AdultBlock.FAMILY_DOH_HOST to AdultBlock.FAMILY_DNS_IPS,
-        "cloudflare-dns.com" to listOf("104.16.248.249", "104.16.249.249"),
+        // The forced normal Cloudflare resolver: pinned so
+        // bootstrapping it never needs a lookup of its own hostname.
+        AdultBlock.CLOUDFLARE_DOH_HOST to AdultBlock.CLOUDFLARE_DNS_IPS,
         "dns.cloudflare.com" to listOf("162.159.61.8", "172.64.41.8"),
         "one.one.one.one" to listOf("1.1.1.1", "1.0.0.1"),
         "1dot1dot1dot1.cloudflare-dns.com" to listOf("1.1.1.1", "1.0.0.1"),
@@ -317,17 +316,17 @@ object XrayJsonBuilder {
         remoteDns: String = ENGINE_REMOTE_DNS,
     ): String {
         // [remoteDns] is accepted for call-site compatibility but ignored:
-        // the adult block forces family DoH in dns() for every engine
-        // behind this front (Aether/Psiphon/Lantern/Geph/Tor/… inherit
-        // the block rule + family resolver from assemble()).
+        // dns() forces normal Cloudflare DoH for every engine behind
+        // this front (Aether/Psiphon/Lantern/Geph/Tor/… inherit the
+        // adult routing rule + Cloudflare resolver from assemble()).
         @Suppress("UNUSED_PARAMETER") val ignoredRemoteDns = remoteDns
         val frontOptions = options.copy(
             carrier = false,
             localDns = true,
             dialerSocksPort = null,
             serverDns = emptyList(),
-            remoteDns = AdultBlock.FAMILY_DOH,
-            directDns = AdultBlock.FAMILY_DOH,
+            remoteDns = AdultBlock.CLOUDFLARE_DOH,
+            directDns = AdultBlock.CLOUDFLARE_DOH,
             engineFront = front,
         )
         return assemble(socksPort, frontOptions, forSpeedtest = false) {
@@ -339,10 +338,10 @@ object XrayJsonBuilder {
      * Standalone DoH profile (SlipNet-style, DNS-only): DNS queries go
      * through Xray's DNS module, everything else leaves direct through
      * freedom. No tunnel domain/key and no proxy hop. The profile's
-     * chosen DoH server ([dohUrl]) is overridden by the always-on adult
-     * block: resolution is forced to Cloudflare for Families DoH, and
-     * assemble() still emits the adult routing rule first, so direct
-     * egress cannot reach an adult domain either.
+     * chosen DoH server ([dohUrl]) is overridden: resolution is
+     * forced to normal Cloudflare DoH, and assemble() still emits
+     * the always-on adult routing rule first, so direct egress
+     * cannot reach an adult domain either.
      */
     fun buildDohOnly(
         dohUrl: String,
@@ -350,7 +349,7 @@ object XrayJsonBuilder {
         options: BuildOptions = BuildOptions(),
     ): String {
         @Suppress("UNUSED_PARAMETER") val ignoredDohUrl = dohUrl
-        val url = AdultBlock.FAMILY_DOH
+        val url = AdultBlock.CLOUDFLARE_DOH
         val dohOptions = options.copy(
             carrier = false,
             localDns = true,
@@ -695,7 +694,7 @@ object XrayJsonBuilder {
 
     /** Outbounds for a per-app lane from a raw-JSON profile (Serverless or custom). */
     internal fun liftLaneOutbounds(rawJson: String, tag: String): List<JsonObject>? =
-        if (CustomConfig.isServerless(rawJson)) {
+        if (CustomConfig.isMitmOrServerless(rawJson)) {
             runCatching { liftServerlessDialer(rawJson, udp = false, tag = tag) }.getOrNull()
         } else {
             liftCustomOutbounds(rawJson, tag)
@@ -877,8 +876,9 @@ object XrayJsonBuilder {
                     // direct/bypass-Iran and the engine egress, so no lane
                     // or rule can route around it. geosite only when the
                     // geo files actually carry category-porn; the keyword/
-                    // token-regex layer and family DoH (see dns()) keep
-                    // blocking when they do not. Emitted for speedtest
+                    // token-regex layer keeps blocking when they do not
+                    // (DNS is normal Cloudflare, never the filter).
+                    // Emitted for speedtest
                     // builds too: no path runs without it.
                     add(adultBlockRule("block", geoSite(options, "category-porn")))
                     // Domain/IP kill switch: right after the adult
@@ -1090,12 +1090,12 @@ object XrayJsonBuilder {
         val ruleGroups: Map<String, RuleGroup> = emptyMap(),
 
         val ruleGroupTuning: AutoSelectTuning = AutoSelectTuning(),
-        // Ignored by dns(): the adult block forces family DoH. Kept as
-        // fields so settings plumbing compiles unchanged.
-        val remoteDns: String = AdultBlock.FAMILY_DOH,
+        // Ignored by dns(), which forces normal Cloudflare DoH. Kept
+        // as fields so settings plumbing compiles unchanged.
+        val remoteDns: String = AdultBlock.CLOUDFLARE_DOH,
 
         val serverDns: List<String> = emptyList(),
-        val directDns: String = AdultBlock.FAMILY_DOH,
+        val directDns: String = AdultBlock.CLOUDFLARE_DOH,
         val muxEnabled: Boolean = false,
         val muxConcurrency: Int = 8,
         val fragmentEnabled: Boolean = false,
@@ -1435,25 +1435,25 @@ object XrayJsonBuilder {
     }
 
     private fun dns(options: BuildOptions, split: DnsSplit) = buildJsonObject {
-        // ADULT BLOCK: every resolver is forced to Cloudflare for
-        // Families DoH. options.remoteDns / directDns / serverDns (user
-        // settings, per-server DNS) are deliberately ignored here — no
-        // setting can point resolution at an unfiltered resolver. The
-        // split below only decides which outbound carries the family
-        // query (proxy vs direct for domestic/LAN/endpoint names).
-        val family = AdultBlock.FAMILY_DOH
+        // Every resolver is forced to normal Cloudflare DoH.
+        // options.remoteDns / directDns / serverDns (user settings,
+        // per-server DNS) are deliberately ignored here. Adult
+        // filtering is routing-only (see AdultBlock); the split
+        // below only decides which outbound carries the DoH query
+        // (proxy vs direct for domestic/LAN/endpoint names).
+        val doh = AdultBlock.CLOUDFLARE_DOH
         val hosts = options.dnsHosts.split(',', '\n').mapNotNull {
             val e = it.trim()
             val i = e.lastIndexOf(':')
             if (i > 0) e.substring(0, i).trim() to e.substring(i + 1).trim() else null
         }.filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
             // A host pin must not resolve an adult name around the
-            // family resolver, nor redirect the family resolver itself.
+            // routing block, nor redirect the Cloudflare resolver.
             .filterNot { AdultBlock.matches(it.first) }
-            .filterNot { it.first.equals(AdultBlock.FAMILY_DOH_HOST, ignoreCase = true) }
+            .filterNot { it.first.equals(AdultBlock.CLOUDFLARE_DOH_HOST, ignoreCase = true) }
 
         val dnsServerHosts = listOf(
-            AdultBlock.FAMILY_DOH_HOST to KNOWN_DNS_HOSTS.getValue(AdultBlock.FAMILY_DOH_HOST),
+            AdultBlock.CLOUDFLARE_DOH_HOST to KNOWN_DNS_HOSTS.getValue(AdultBlock.CLOUDFLARE_DOH_HOST),
         )
 
         val pinnedServers = if (options.outboundDomainResolve == "1") {
@@ -1481,19 +1481,19 @@ object XrayJsonBuilder {
                 putJsonArray("domains") { add(ONION_DOMAIN) }
                 put("skipFallback", true)
             }
-            add(family)
+            add(doh)
             if (fakeDnsActive(options)) addJsonObject {
-                put("address", family)
+                put("address", doh)
                 putJsonArray("domains") { REAL_ANSWER_DOMAINS.forEach { add(it) } }
                 put("skipFallback", true)
             }
             if (split.proxyDomains.isNotEmpty()) addJsonObject {
-                put("address", family)
+                put("address", doh)
                 putJsonArray("domains") { split.proxyDomains.forEach { add(it) } }
             }
             split.domesticServers.forEach { (tag, domains) ->
                 addJsonObject {
-                    put("address", family)
+                    put("address", doh)
                     putJsonArray("domains") { domains.forEach { add(it) } }
 
                     put("skipFallback", true)
@@ -1523,6 +1523,7 @@ object XrayJsonBuilder {
         dnsHijack: Boolean,
         laneRules: List<JsonObject> = emptyList(),
         hijackInboundTags: List<String> = emptyList(),
+        synthesizeDomainStrategy: Boolean = true,
     ): JsonObject {
         val existing = (routing?.get("rules") as? JsonArray).orEmpty()
         val alreadyHijacked = existing.any { element ->
@@ -1532,7 +1533,12 @@ object XrayJsonBuilder {
         }
         return buildJsonObject {
             routing?.forEach { (k, v) -> if (k != "rules") put(k, v) }
-            if (routing?.get("domainStrategy") == null) put("domainStrategy", "AsIs")
+            // Serverless/MITM: routing stays upstream-verbatim apart
+            // from the prepended adult/lane rules — no synthesized
+            // domainStrategy (AsIs is Xray's default anyway).
+            if (synthesizeDomainStrategy && routing?.get("domainStrategy") == null) {
+                put("domainStrategy", "AsIs")
+            }
             putJsonArray("rules") {
                 add(adultBlockRule(AdultBlock.XRAY_BLOCK_TAG, geositeAvailable))
                 // Per-app lanes right after the adult block, ahead of
@@ -1561,13 +1567,13 @@ object XrayJsonBuilder {
     }
 
     /**
-     * Raw-JSON DNS with every server forced to family DoH. Split entries
+     * Raw-JSON DNS with every server forced to Cloudflare DoH. Split entries
      * keep their domains/tag/skipFallback (so a domestic split still
      * routes direct), only the resolver address changes. `fakedns`
-     * entries stay; adult host pins are dropped and the family hostname
-     * is pinned to its family IPs.
+     * entries stay; adult host pins are dropped and the Cloudflare hostname
+     * is pinned to its Cloudflare IPs.
      */
-    private fun forceFamilyDns(
+    private fun forceCloudflareDns(
         dns: JsonObject?,
         dnsTag: String,
         options: BuildOptions = BuildOptions(),
@@ -1586,26 +1592,26 @@ object XrayJsonBuilder {
             if (options.preferIpv6 && options.enableIpv6) "UseIP" else "UseIPv4",
         )
         val hosts = (dns?.get("hosts") as? JsonObject).orEmpty()
-            .filterKeys { !AdultBlock.matches(it) && !it.equals(AdultBlock.FAMILY_DOH_HOST, ignoreCase = true) }
+            .filterKeys { !AdultBlock.matches(it) && !it.equals(AdultBlock.CLOUDFLARE_DOH_HOST, ignoreCase = true) }
         putJsonObject("hosts") {
             hosts.forEach { (k, v) -> put(k, v) }
-            putJsonArray(AdultBlock.FAMILY_DOH_HOST) {
-                AdultBlock.FAMILY_DNS_IPS.forEach { add(it) }
+            putJsonArray(AdultBlock.CLOUDFLARE_DOH_HOST) {
+                AdultBlock.CLOUDFLARE_DNS_IPS.forEach { add(it) }
             }
         }
         val servers = (dns?.get("servers") as? JsonArray).orEmpty()
         putJsonArray("servers") {
-            if (servers.isEmpty()) add(AdultBlock.FAMILY_DOH)
+            if (servers.isEmpty()) add(AdultBlock.CLOUDFLARE_DOH)
             servers.forEach { entry ->
                 when (entry) {
                     is JsonPrimitive -> add(
                         if (entry.content.equals("fakedns", ignoreCase = true)) entry
-                        else JsonPrimitive(AdultBlock.FAMILY_DOH),
+                        else JsonPrimitive(AdultBlock.CLOUDFLARE_DOH),
                     )
                     is JsonObject -> add(buildJsonObject {
                         entry.forEach { (k, v) ->
                             // port/clientIp belong to the old plain-DNS
-                            // entry; on the family DoH URL they are stale
+                            // entry; on the Cloudflare DoH URL they are stale
                             // and can break the resolver dial.
                             if (k != "address" && k != "queryStrategy" && k != "port" && k != "clientIp") put(k, v)
                         }
@@ -1613,10 +1619,10 @@ object XrayJsonBuilder {
                         put(
                             "address",
                             if (address.equals("fakedns", ignoreCase = true)) "fakedns"
-                            else AdultBlock.FAMILY_DOH,
+                            else AdultBlock.CLOUDFLARE_DOH,
                         )
                     })
-                    else -> add(JsonPrimitive(AdultBlock.FAMILY_DOH))
+                    else -> add(JsonPrimitive(AdultBlock.CLOUDFLARE_DOH))
                 }
             }
         }
@@ -1649,6 +1655,30 @@ object XrayJsonBuilder {
         }
     }
 
+    /** JSON-aware CA file rewrite. Any certificateFile/keyFile whose
+     *  basename is the previous CA name (bare, ./<name>, or a PattNG
+     *  asset path) becomes the bare canonical mycert.crt/mycert.key
+     *  the core resolves in filesDir/assets; a mycert.* value stays
+     *  mycert.*, normalized to the same bare name — covers MITM v29
+     *  tls-decrypt inbounds. Other fields are untouched. */
+    private fun rewriteMitmCaFiles(element: JsonElement): JsonElement = when (element) {
+        is JsonObject -> JsonObject(element.mapValues { (k, v) ->
+            val text = (v as? JsonPrimitive)?.contentOrNull
+            val base = text?.substringAfterLast('/')?.substringAfterLast('\\')
+            when {
+                k == "certificateFile" && (base == MitmDomainFronting.LEGACY_CERT_FILE ||
+                    base == MitmDomainFronting.CERT_FILE) ->
+                    JsonPrimitive(MitmDomainFronting.CERT_FILE)
+                k == "keyFile" && (base == MitmDomainFronting.LEGACY_KEY_FILE ||
+                    base == MitmDomainFronting.KEY_FILE) ->
+                    JsonPrimitive(MitmDomainFronting.KEY_FILE)
+                else -> rewriteMitmCaFiles(v)
+            }
+        })
+        is JsonArray -> JsonArray(element.map(::rewriteMitmCaFiles))
+        else -> element
+    }
+
     fun normalizeRawJson(
         rawJson: String,
         socksPort: Int = LocalProxy.SOCKS_PORT,
@@ -1659,23 +1689,36 @@ object XrayJsonBuilder {
         options: BuildOptions = BuildOptions(),
     ): String {
         // MITM raw configs (patterniha/PattNG) reference mycert.crt/
-        // mycert.key; our asset pair is zed-mitm-ca.crt/.key.
-        val renamedRaw = rawJson
-            .replace(MitmDomainFronting.LEGACY_CERT_FILE, MitmDomainFronting.CERT_FILE)
-            .replace(MitmDomainFronting.LEGACY_KEY_FILE, MitmDomainFronting.KEY_FILE)
-        if (renamedRaw != rawJson) {
+        // mycert.key — our canonical asset pair, kept as-is. A config
+        // saved while the previous names were canonical has its
+        // certificateFile/keyFile basenames rewritten to mycert.*
+        // (JSON-aware, see rewriteMitmCaFiles; no blunt text replace,
+        // so remarks/other fields mentioning the old name survive).
+        if (MitmDomainFronting.LEGACY_CERT_FILE in rawJson ||
+            MitmDomainFronting.LEGACY_KEY_FILE in rawJson
+        ) {
             dev.cluvex.zedsecure.core.LogBus.append(
-                "I/MITM: stage=ca-files rewritten mycert.* -> zed-mitm-ca.* in raw config",
+                "I/MITM: stage=ca-files rewritten previous CA names -> mycert.* in raw config",
             )
         }
-        val root = ImportedListeners.xray(leanJson.parseToJsonElement(Jsonc.strip(renamedRaw)) as JsonObject)
+        val root = rewriteMitmCaFiles(
+            ImportedListeners.xray(leanJson.parseToJsonElement(Jsonc.strip(rawJson)) as JsonObject),
+        ) as JsonObject
 
         // ADULT BLOCK (absolute, no toggle): a raw config keeps its own
         // routing/outbounds, but never around the block. We prepend the
-        // adult rule first, hijack port 53 into the DNS module, force
-        // every DNS server to family DoH, force sniffing on local
-        // inbounds, and add our own blackhole outbound (a raw outbound
-        // already tagged "block" might be a freedom in disguise).
+        // adult rule first and add our own blackhole outbound (a raw
+        // outbound already tagged "block" might be a freedom in
+        // disguise). Non-serverless raw also gets the port-53 hijack
+        // into the DNS module, forced Cloudflare DoH and forced
+        // sniffing on local inbounds. Serverless/MITM raw gets NONE
+        // of those three: upstream clean ZedSecurePlus left its own
+        // DNS/inbounds/routing untouched, and each transform can
+        // break it (hijack pre-empts the config's own port-53 rule;
+        // forced sniffing changes dial-by-domain for
+        // finalmask/fromMitM paths; forced DoH died EOF on the A54).
+        // Only (a) the adult rule first, (b) per-app lane
+        // inbounds/rules and (c) mycert.* names are added there.
         val rawOutbounds = (root["outbounds"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
         fun tagOf(o: JsonObject) = (o["tag"] as? JsonPrimitive)?.content
         fun protocolOf(o: JsonObject) = (o["protocol"] as? JsonPrimitive)?.content?.lowercase()
@@ -1686,16 +1729,19 @@ object XrayJsonBuilder {
             ?.takeIf { it.isNotBlank() } ?: TAG_DNS_MODULE
         // v14 (proven on the A54, v13 log): a Serverless config keeps
         // its OWN dns block and its OWN DNS routing exactly as
-        // upstream. Forcing family DoH into it and prepending a
+        // upstream. Forcing a resolver into it and prepending a
         // dns-module -> masked-freedom rule killed every DNS dial
-        // (EOF on family.cloudflare-dns.com, rcode 2) while the same
+        // (EOF on the forced DoH host, rcode 2) while the same
         // config connected in the original app: the config's own
         // resolver/repack chain is part of how Serverless works, not
         // a setting to override. The adult geosite rule still goes
-        // first and port 53 from app inbounds is still hijacked into
-        // the config's own dns-module; lanes and the domain kill
-        // switch merge as before. Non-serverless raw configs keep
-        // the family-DoH forcing below, unchanged.
+        // first; lanes and the domain kill switch merge as before.
+        // v20 upstream-verbatim pass: the port-53 hijack into its
+        // dns-module and forced sniffing are also off for
+        // Serverless/MITM (own routing/inbounds untouched apart
+        // from adult-first + lanes + mycert names).
+        // Non-serverless raw configs keep the forced-DoH forcing
+        // below, unchanged.
         val ownDnsRule = ((root["routing"] as? JsonObject)?.get("rules") as? JsonArray)
             ?.any { element ->
                 val rule = element as? JsonObject ?: return@any false
@@ -1708,11 +1754,9 @@ object XrayJsonBuilder {
         val serverless = runCatching { CustomConfig.isMitmOrServerless(rawJson) }.getOrDefault(false)
         if (serverless && !forSpeedtest) {
             dev.cluvex.zedsecure.core.LogBus.append(
-                "I/MITM: stage=dns own-dns-kept family-doh=off dot853=off (serverless/MITM raw config)",
+                "I/MITM: stage=dns own-dns-kept forced-doh=off dot853=off (serverless/MITM raw config)",
             )
         }
-        val maskedEgressTag: String? = null
-        val familyDnsOutTag: String? = null
         // Serverless: never prepend a dns-module rule (own rule, or
         // the config's own rules deciding the module's egress, stay
         // exactly upstream). Other raw configs: as before.
@@ -1749,19 +1793,22 @@ object XrayJsonBuilder {
             tag to built
         }
         val laneRules: List<JsonObject> = laneInbounds.flatMap { app ->
-            listOf(
-                buildJsonObject {
-                    put("type", "field")
-                    putJsonArray("inboundTag") { add(app.tag) }
-                    put("port", "53")
-                    put("outboundTag", dnsOutTag)
-                },
-                buildJsonObject {
-                    put("type", "field")
-                    putJsonArray("inboundTag") { add(app.tag) }
-                    put("outboundTag", emittedTagFor(app.outboundTag))
-                },
-            )
+            // Serverless/MITM main: no lane port-53 rule into the
+            // MAIN config's dns-module — a lane app's DNS is an
+            // ordinary flow through its own lane outbound, exactly
+            // like the per-app front treats it. Non-serverless raw
+            // keeps the hijack into its forced-Cloudflare module.
+            val dnsRule = if (serverless) emptyList() else listOf(buildJsonObject {
+                put("type", "field")
+                putJsonArray("inboundTag") { add(app.tag) }
+                put("port", "53")
+                put("outboundTag", dnsOutTag)
+            })
+            dnsRule + buildJsonObject {
+                put("type", "field")
+                putJsonArray("inboundTag") { add(app.tag) }
+                put("outboundTag", emittedTagFor(app.outboundTag))
+            }
         }
         val rawInboundTags = ((root["inbounds"] as? JsonArray).orEmpty())
             .mapNotNull { it as? JsonObject }
@@ -1772,9 +1819,10 @@ object XrayJsonBuilder {
             .ifEmpty { listOf(TAG_SOCKS_IN) }
         val forcedRouting = adultForcedRouting(
             baseRouting, adultGeosite, dnsOutTag, dnsTag, dnsProxyTag,
-            dnsHijack = !forSpeedtest,
+            dnsHijack = !forSpeedtest && !serverless,
             laneRules = laneRules,
             hijackInboundTags = rawInboundTags + laneInbounds.map { it.tag },
+            synthesizeDomainStrategy = !serverless,
         )
         if (!forSpeedtest) {
             // Sanitized start diagnostic: tags/protocols/counts only,
@@ -1782,7 +1830,7 @@ object XrayJsonBuilder {
             // a raw/Serverless start dies.
             dev.cluvex.zedsecure.core.LogBus.append(
                 "I/RawMain: serverless=$serverless ownDnsRule=$ownDnsRule dnsTag=$dnsTag " +
-                    "dnsProxyTag=$dnsProxyTag maskedEgress=$maskedEgressTag familyDnsOut=$familyDnsOutTag lanes=${laneInbounds.size} " +
+                    "dnsProxyTag=$dnsProxyTag lanes=${laneInbounds.size} " +
                     "outbounds=" + rawOutbounds.joinToString(",") { "${tagOf(it)}:${protocolOf(it)}" } +
                     " rules=" + ((root["routing"] as? JsonObject)?.get("rules") as? JsonArray)?.size +
                     " geoReady=$geoAssetsAvailable adultGeosite=$adultGeosite",
@@ -1800,14 +1848,17 @@ object XrayJsonBuilder {
                             if (!rewroteSocks && ib is JsonObject &&
                                 (ib["protocol"] as? JsonPrimitive)?.content?.lowercase() in LOCAL_INBOUND_PROTOCOLS
                             ) {
-                                add(forceSniffing(buildJsonObject {
+                                val rewritten = buildJsonObject {
                                     ib.forEach { (key, x) -> if (key != "port" && key != "listen") put(key, x) }
                                     put("listen", "127.0.0.1")
                                     put("port", socksPort)
-                                }, root))
+                                }
+                                add(if (serverless) rewritten else forceSniffing(rewritten, root))
                                 rewroteSocks = true
                             } else {
-                                add(if (ib is JsonObject) forceSniffing(ib, root) else ib)
+                                add(
+                                    if (ib is JsonObject && !serverless) forceSniffing(ib, root) else ib,
+                                )
                             }
                         }
                         if (!rewroteSocks) add(socksInbound(socksPort))
@@ -1830,31 +1881,32 @@ object XrayJsonBuilder {
                             add(if (ob is JsonObject) sanitizeOutbound(ob, forSpeedtest) else ob)
                         }
                         laneOutboundLists.values.flatten().forEach { add(it) }
-                        add(buildJsonObject {
+                        // Speedtest probes measure the config as-is
+                        // (upstream dropped routing there): no adult
+                        // blackhole either. Serverless gets no
+                        // injected dns outbound — nothing hijacks
+                        // port 53 into it any more.
+                        if (!forSpeedtest) add(buildJsonObject {
                             put("tag", AdultBlock.XRAY_BLOCK_TAG)
                             put("protocol", "blackhole")
                         })
-                        if (!forSpeedtest && familyDnsOutTag != null) add(buildJsonObject {
-                            put("tag", familyDnsOutTag)
-                            put("protocol", "freedom")
-                            putJsonObject("settings") { put("domainStrategy", "AsIs") }
-                        })
-                        if (!forSpeedtest && existingDnsOutTag == null) add(buildJsonObject {
+                        if (!forSpeedtest && !serverless && existingDnsOutTag == null) add(buildJsonObject {
                             put("tag", dnsOutTag)
                             put("protocol", "dns")
                         })
                     }
 
-                    "routing" -> put("routing", forcedRouting)
+                    "routing" -> if (!forSpeedtest) put("routing", forcedRouting)
                     "dns" -> if (!forSpeedtest) {
                         // Serverless keeps its own dns (v14) — own
-                        // resolver, no family DoH — except adult
+                        // resolver, no forced DoH — except adult
                         // dns.hosts pins, which would resolve an
-                        // adult name around every layer; those are
-                        // stripped. Other raw configs get family
-                        // DoH forced.
+                        // adult name around the routing block; those
+                        // are stripped (a cloudflare-dns.com pin is
+                        // its own bootstrap and stays). Other raw
+                        // configs get normal Cloudflare DoH forced.
                         if (serverless) put("dns", stripAdultHostPins(v))
-                        else put("dns", forceFamilyDns(v as? JsonObject, dnsTag, options))
+                        else put("dns", forceCloudflareDns(v as? JsonObject, dnsTag, options))
                     }
                     "fakedns" -> if (!forSpeedtest) put(k, v)
                     "policy" -> if (!forSpeedtest) put("policy", withStatsPolicy(v as? JsonObject))
@@ -1882,20 +1934,20 @@ object XrayJsonBuilder {
             if (forSpeedtest && root["inbounds"] == null) {
                 putJsonArray("inbounds") {}
             }
-            if (root["routing"] == null) put("routing", forcedRouting)
-            if (!forSpeedtest && root["dns"] == null) {
-                // No dns block: Serverless gets only the module tag
-                // the port-53 hijack needs (no injected resolver);
-                // other raw configs get the family resolver.
-                if (serverless) putJsonObject("dns") { put("tag", dnsTag) }
-                else put("dns", forceFamilyDns(null, dnsTag, options))
+            if (!forSpeedtest && root["routing"] == null) put("routing", forcedRouting)
+            if (!forSpeedtest && !serverless && root["dns"] == null) {
+                // No dns block: non-serverless raw gets the forced
+                // Cloudflare resolver. Serverless/MITM gets no dns
+                // block injected at all (upstream-verbatim; nothing
+                // hijacks port 53 into a module any more).
+                put("dns", forceCloudflareDns(null, dnsTag, options))
             }
             if (root["outbounds"] == null) putJsonArray("outbounds") {
-                add(buildJsonObject {
+                if (!forSpeedtest) add(buildJsonObject {
                     put("tag", AdultBlock.XRAY_BLOCK_TAG)
                     put("protocol", "blackhole")
                 })
-                if (!forSpeedtest) add(buildJsonObject {
+                if (!forSpeedtest && !serverless) add(buildJsonObject {
                     put("tag", dnsOutTag)
                     put("protocol", "dns")
                 })
@@ -1916,15 +1968,14 @@ object XrayJsonBuilder {
         else DomainKillSwitch.mergeIntoXray(encoded, options.killSwitchLists)
     }
 
-    /** Drop dns.hosts pins for adult names (and for the family
-     *  resolver host itself); everything else verbatim. */
+    /** Drop dns.hosts pins for adult names only; everything else
+     *  verbatim — including a cloudflare-dns.com pin, which on a
+     *  Serverless/MITM config is the config's own resolver
+     *  bootstrap, not our forced DoH (that forcing is off here). */
     private fun stripAdultHostPins(dns: JsonElement): JsonElement {
         val obj = dns as? JsonObject ?: return dns
         val hosts = obj["hosts"] as? JsonObject ?: return dns
-        val kept = hosts.filterKeys {
-            !AdultBlock.matches(it) &&
-                !it.equals(AdultBlock.FAMILY_DOH_HOST, ignoreCase = true)
-        }
+        val kept = hosts.filterKeys { !AdultBlock.matches(it) }
         return if (kept.size == hosts.size) dns
         else JsonObject(obj + ("hosts" to JsonObject(kept)))
     }
