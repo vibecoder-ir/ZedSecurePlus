@@ -231,6 +231,8 @@ internal fun BentoHome(
 
                     active?.subscription?.let { sub -> BentoSubscriptionStrip(sub, onClick = onBrowseConfigs) }
 
+                    dev.cluvex.zedsecure.ui.home.NetMergeHomeCard()
+
                     if (prefs.homeSpeed) {
                         Row(
                             Modifier.fillMaxWidth().tourTarget(TourTargets.TRAFFIC),

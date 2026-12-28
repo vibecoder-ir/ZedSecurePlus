@@ -333,6 +333,15 @@ fun MainScaffold(
       ) {
       androidx.compose.runtime.CompositionLocalProvider(
           dev.cluvex.zedsecure.ui.glass.LocalGlassSearch provides (if (glass) glassSearch else null),
+          dev.cluvex.zedsecure.ui.home.LocalNetMergeUi provides dev.cluvex.zedsecure.ui.home.NetMergeUi(
+              enabled = settings.netMergeEnabled,
+              splitEvenly = settings.netMergeSplitEvenly,
+              onChange = { enabled, evenly ->
+                  onUpdateSettings {
+                      it.copy(netMergeEnabled = enabled, netMergeSplitEvenly = evenly)
+                  }
+              },
+          ),
       ) {
         val sign = dev.cluvex.zedsecure.ui.motion.layoutSign()
         AnimatedContent(

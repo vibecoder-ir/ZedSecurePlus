@@ -103,6 +103,10 @@ interface Platform {
 
     val supportsPerAppProxy: Boolean get() = false
 
+    /** Net-merge (Wi-Fi + cellular balancing) needs Android
+     *  requestNetwork/bindSocket; other platforms hide the card. */
+    val supportsNetMerge: Boolean get() = false
+
     val adminAccess: AdminAccess? get() = null
 
     val supportsDynamicColor: Boolean get() = false

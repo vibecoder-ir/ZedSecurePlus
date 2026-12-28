@@ -1847,9 +1847,13 @@ object XrayJsonBuilder {
 
                     "routing" -> put("routing", forcedRouting)
                     "dns" -> if (!forSpeedtest) {
-                        // Serverless keeps its own dns verbatim (v14);
-                        // other raw configs get family DoH forced.
-                        if (serverless) put("dns", v)
+                        // Serverless keeps its own dns (v14) — own
+                        // resolver, no family DoH — except adult
+                        // dns.hosts pins, which would resolve an
+                        // adult name around every layer; those are
+                        // stripped. Other raw configs get family
+                        // DoH forced.
+                        if (serverless) put("dns", stripAdultHostPins(v))
                         else put("dns", forceFamilyDns(v as? JsonObject, dnsTag, options))
                     }
                     "fakedns" -> if (!forSpeedtest) put(k, v)
@@ -1910,6 +1914,19 @@ object XrayJsonBuilder {
         // probes, which must measure the config as-is.
         return if (forSpeedtest) encoded
         else DomainKillSwitch.mergeIntoXray(encoded, options.killSwitchLists)
+    }
+
+    /** Drop dns.hosts pins for adult names (and for the family
+     *  resolver host itself); everything else verbatim. */
+    private fun stripAdultHostPins(dns: JsonElement): JsonElement {
+        val obj = dns as? JsonObject ?: return dns
+        val hosts = obj["hosts"] as? JsonObject ?: return dns
+        val kept = hosts.filterKeys {
+            !AdultBlock.matches(it) &&
+                !it.equals(AdultBlock.FAMILY_DOH_HOST, ignoreCase = true)
+        }
+        return if (kept.size == hosts.size) dns
+        else JsonObject(obj + ("hosts" to JsonObject(kept)))
     }
 
     private fun withStatsPolicy(policy: JsonObject?): JsonObject {

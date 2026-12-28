@@ -443,6 +443,8 @@ internal fun NoirHome(
                         animate = animate,
                         modifier = Modifier.rise(4).tourTargetInPage(TourTargets.CORE),
                     )
+                    Spacer(Modifier.height(16.dp))
+                    dev.cluvex.zedsecure.ui.home.NetMergeHomeCard(Modifier.rise(5))
                     if (localProxyAddress != null && live) {
                         Spacer(Modifier.height(12.dp))
                         ProxyChip(localProxyAddress, Modifier.align(Alignment.CenterHorizontally))
@@ -1382,6 +1384,7 @@ private fun ConnectionSheet(
                 onRefreshInfo = onRefreshInfo,
                 modifier = Modifier.rise(3),
             )
+            dev.cluvex.zedsecure.ui.home.NetMergeNetworksSection(Modifier.rise(4))
             val refreshLabel = stringResource(Res.string.info_refresh)
             val speedLabel = stringResource(Res.string.title_speedtest)
             val mapLabel = stringResource(Res.string.map_title)

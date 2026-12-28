@@ -85,6 +85,9 @@ fun RoutingScreen(
     activeProfile: dev.cluvex.zedsecure.domain.config.VpnProfile? = null,
 ) {
     val platform = LocalPlatform.current
+    LaunchedEffect(Unit) {
+        dev.cluvex.zedsecure.domain.config.AdultBlock.logRouting()
+    }
     val importOkMsg = stringResource(Res.string.routing_import_ok)
     val importFailMsg = stringResource(Res.string.routing_import_failed)
     val exportOkMsg = stringResource(Res.string.routing_export_ok)
@@ -286,6 +289,15 @@ fun RoutingScreen(
                         subtitle = stringResource(Res.string.routing_block_ads_desc),
                         checked = settings.blockAds,
                         onCheckedChange = { v -> onUpdate { it.copy(blockAds = v) } },
+                    )
+                    // Adult block: visible, locked, always on. No
+                    // setting backs this row and the switch cannot
+                    // be turned off; every config builder injects
+                    // the block unconditionally (see AdultBlock).
+                    LockedToggleRow(
+                        title = stringResource(Res.string.routing_block_adult),
+                        subtitle = stringResource(Res.string.routing_block_adult_desc),
+                        lockedDescription = stringResource(Res.string.routing_block_adult_locked),
                     )
                 }
                 if (rules.isNotEmpty()) {
@@ -596,6 +608,42 @@ private fun ToggleRow(
             }
         }
         Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+@Composable
+private fun LockedToggleRow(
+    title: String,
+    subtitle: String,
+    lockedDescription: String,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            painterResource(Res.drawable.ic_lock),
+            contentDescription = lockedDescription,
+            modifier = Modifier.size(18.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        // Locked status, not a control: always checked, disabled,
+        // no change handler exists to turn the block off.
+        Switch(checked = true, onCheckedChange = null, enabled = false)
     }
 }
 

@@ -22,6 +22,17 @@ package dev.cluvex.zedsecure.domain.config
  */
 object AdultBlock {
 
+    /** The Routing screen shows this as a locked, always-on entry:
+     *  there is no setting behind it and no way to switch it off. */
+    const val ALWAYS_ON = true
+
+    /** Exact start/routing diagnostic line (phone-log proof). */
+    const val ROUTING_LOG_LINE = "I/AdultBlock stage=routing always-on"
+
+    fun logRouting() {
+        dev.cluvex.zedsecure.core.LogBus.append(ROUTING_LOG_LINE)
+    }
+
     /** Cloudflare for Families DoH (blocks malware + adult content).
      *  Hostname form is REQUIRED: the family endpoint's certificate
      *  carries no IP SANs, so the v9-v11 IP-literal URL

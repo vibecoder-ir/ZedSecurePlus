@@ -552,6 +552,19 @@ data class AppSettings(
     val localProxyAuth: Boolean = true,
 
     val reconnectOnNetworkChange: Boolean = true,
+
+    // Net-merge (v18, default OFF): keep Wi-Fi + mobile data (+
+    // ethernet) up at once and balance the chosen config's
+    // outgoing connections across them, weighted by link
+    // downstream bandwidth. Per-connection load balancing, NOT
+    // bonding: one connection rides one network, the aggregate
+    // only grows with several connections at once, and mux is
+    // stripped from the merged config so streams can spread.
+    // Home-screen toggle; see NetMergeConfig / NetMergeController.
+    val netMergeEnabled: Boolean = false,
+
+    // Split new connections evenly instead of by bandwidth.
+    val netMergeSplitEvenly: Boolean = false,
 ) {
     val useHevTun: Boolean get() = true
 

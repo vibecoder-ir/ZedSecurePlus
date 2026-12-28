@@ -556,7 +556,7 @@ class ZedVpnService : VpnService() {
         perAppLanes.all { portsByTag[it.inboundTag] == it.xrayPort }
     }.getOrDefault(false)
 
-    private fun startTunnel(configJson: String, socksPort: Int, kind: String) {
+    private fun startTunnel(rawConfigJson: String, socksPort: Int, kind: String) {
         awaitTeardown()
         if (sealed || stopRequests.get() != startMark) {
             LogBus.append("I/Disconnect came before the tunnel started; not starting it")
@@ -600,6 +600,12 @@ class ZedVpnService : VpnService() {
             dev.cluvex.zedsecure.domain.config.LocalProxyAuth.end()
             null
         }
+
+        // Net-merge: balancer up first (requestNetwork keeps Wi-Fi
+        // + cellular up together), then the chosen config is
+        // rewritten to dial through it. Toggle off = config string
+        // untouched, byte-identical to before v18.
+        val configJson = applyNetMerge(rawConfigJson, kind, settings)
 
         if (proxyOnly) {
             if (kind == VpnManager.KIND_XRAY) { startProxyOnly(configJson, socksPort); return }
@@ -704,6 +710,136 @@ class ZedVpnService : VpnService() {
             StartPlanner.KIND_RAKHSH -> startRakhsh(configJson, descriptor, tunMtu)
             else -> startXray(configJson, socksPort, descriptor, tunMtu)
         }
+    }
+
+    /**
+     * Net-merge wiring: when the home toggle is on, start the
+     * balancer (requestNetwork Wi-Fi+cellular+ethernet, loopback
+     * SOCKS5) and rewrite the chosen config so its proxy
+     * outbounds dial through it — per-connection weighted load
+     * balancing, not bonding. Toggle off returns [configJson]
+     * untouched. Engine mains that dial the physical network
+     * themselves (Aether/Psiphon/Tor/SSH/Lantern/Geph/Firefox/
+     * Apps Script/DNS-tunnel/MasterDNS/Rakhsh/OpenConnect) cannot
+     * be steered this way; that is logged, never faked.
+     */
+    private fun applyNetMerge(configJson: String, kind: String, settings: AppSettings): String {
+        if (!settings.netMergeEnabled) {
+            NetMergeController.stop(this)
+            return configJson
+        }
+        val wireable = kind in setOf(
+            VpnManager.KIND_XRAY, VpnManager.KIND_SINGBOX,
+            VpnManager.KIND_SNISPOOF, VpnManager.KIND_WSTUNNEL,
+            VpnManager.KIND_CROSS_CHAIN,
+        )
+        if (!wireable) {
+            LogBus.append(
+                "W/NetMerge: stage=start kind=$kind dials the physical network itself and " +
+                    "cannot be balanced; connecting unmerged (net-merge works with Xray/" +
+                    "sing-box configs and Xray-carrier chains)",
+            )
+            NetMergeController.stop(this)
+            return configJson
+        }
+        val port = NetMergeController.start(
+            this,
+            splitEvenly = settings.netMergeSplitEvenly,
+            protect = { socket -> runCatching { protect(socket) }.getOrDefault(false) },
+            protectUdp = { socket -> runCatching { protect(socket) }.getOrDefault(false) },
+        )
+        if (port <= 0) {
+            LogBus.append("E/NetMerge: stage=start balancer failed; connecting unmerged")
+            return configJson
+        }
+        val result = when (kind) {
+            VpnManager.KIND_SINGBOX ->
+                dev.cluvex.zedsecure.domain.config.NetMergeConfig.applySingBox(configJson, port)
+            VpnManager.KIND_SNISPOOF, VpnManager.KIND_WSTUNNEL ->
+                netMergeWrapper(configJson, port)
+            VpnManager.KIND_CROSS_CHAIN -> netMergeCrossChain(configJson, port)
+            else -> dev.cluvex.zedsecure.domain.config.NetMergeConfig.applyXray(configJson, port)
+        }
+        if (!result.wired) {
+            LogBus.append(
+                "W/NetMerge: stage=start no outbound could be steered kind=$kind " +
+                    "skipped=${result.skipped.joinToString("; ")}; connecting unmerged",
+            )
+            NetMergeController.stop(this)
+            return configJson
+        }
+        LogBus.append(
+            "I/NetMerge: stage=start wired kind=$kind port=$port " +
+                "outbounds=${result.applied.joinToString(",")} muxStripped=${result.muxStripped}" +
+                if (result.skipped.isNotEmpty()) " skipped=${result.skipped.joinToString("; ")}" else "",
+        )
+        // Probe each merged network's public IP/ISP off-tunnel so
+        // the connection sheet can show Wi-Fi vs mobile identity.
+        NetMergeProbe.probeAsync(this)
+        return result.json
+    }
+
+    /** SNI-spoof/WStunnel wrapper: rewrite the inner Xray config. */
+    private fun netMergeWrapper(
+        configJson: String,
+        port: Int,
+    ): dev.cluvex.zedsecure.domain.config.NetMergeConfig.Result {
+        val wrapper = runCatching { JSONObject(configJson) }.getOrNull()
+            ?: return dev.cluvex.zedsecure.domain.config.NetMergeConfig.Result(
+                configJson, skipped = listOf("wrapper: not JSON"),
+            )
+        val xray = wrapper.optJSONObject("xray")
+            ?: return dev.cluvex.zedsecure.domain.config.NetMergeConfig.Result(
+                configJson, skipped = listOf("wrapper: no xray config"),
+            )
+        val inner = dev.cluvex.zedsecure.domain.config.NetMergeConfig.applyXray(xray.toString(), port)
+        if (!inner.wired) return inner.copy(json = configJson)
+        wrapper.put("xray", JSONObject(inner.json))
+        return inner.copy(json = wrapper.toString())
+    }
+
+    /** Cross-chain: the OUTER carrier dials the physical network,
+     *  so it is the one balanced; the inner rides the carrier. */
+    private fun netMergeCrossChain(
+        configJson: String,
+        port: Int,
+    ): dev.cluvex.zedsecure.domain.config.NetMergeConfig.Result {
+        val wrapper = runCatching { JSONObject(configJson) }.getOrNull()
+            ?: return dev.cluvex.zedsecure.domain.config.NetMergeConfig.Result(
+                configJson, skipped = listOf("cross-chain: not JSON"),
+            )
+        val outerKind = wrapper.optString("outerKind")
+        val outer = wrapper.optString("outer")
+        val result = when (outerKind) {
+            VpnManager.KIND_XRAY ->
+                dev.cluvex.zedsecure.domain.config.NetMergeConfig.applyXray(outer, port)
+            VpnManager.KIND_SINGBOX ->
+                dev.cluvex.zedsecure.domain.config.NetMergeConfig.applySingBox(outer, port)
+            else -> return dev.cluvex.zedsecure.domain.config.NetMergeConfig.Result(
+                configJson,
+                skipped = listOf("cross-chain outer kind=$outerKind dials physical itself"),
+            )
+        }
+        if (!result.wired) return result.copy(json = configJson)
+        wrapper.put("outer", result.json)
+        return result.copy(json = wrapper.toString())
+    }
+
+    /** Mid-session core swaps (network-type/geo rebuilds) replan
+     *  from scratch; re-apply the balancer so net-merge does not
+     *  silently drop out of the swapped config. */
+    private fun reapplyNetMergeXray(configJson: String): String {
+        if (!NetMergeController.isRunning) return configJson
+        val result = dev.cluvex.zedsecure.domain.config.NetMergeConfig
+            .applyXray(configJson, NetMergeController.port)
+        if (result.wired) {
+            LogBus.append(
+                "I/NetMerge: stage=start re-wired after core swap outbounds=${result.applied.joinToString(",")}",
+            )
+            return result.json
+        }
+        LogBus.append("W/NetMerge: stage=start core swap config could not be re-wired; balancer idle")
+        return configJson
     }
 
     private fun startWsTunnel(configJson: String, socksPort: Int, descriptor: ParcelFileDescriptor, tunMtu: Int) {
@@ -2221,7 +2357,13 @@ class ZedVpnService : VpnService() {
 
     private fun watchUnderlyingNetwork() {
         if (underlyingWatch != null || (kind != VpnManager.KIND_XRAY && kind != VpnManager.KIND_CROSS_CHAIN)) return
-        val rebuilds = kind == VpnManager.KIND_XRAY && SettingsRepository(this).settings.value.reconnectOnNetworkChange
+        // With net-merge on, both networks are deliberately up and
+        // the balancer picks per connection; a core rebuild on
+        // every underlying-network flip would thrash the session.
+        val rebuilds = kind == VpnManager.KIND_XRAY &&
+            SettingsRepository(this).settings.value.let {
+                it.reconnectOnNetworkChange && !it.netMergeEnabled
+            }
         underlyingNetwork = null
         val callback = object : android.net.ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: android.net.Network) {
@@ -2273,7 +2415,7 @@ class ZedVpnService : VpnService() {
         }
         swappingCore = true
         val started = try {
-            val config = (plan as StartPlanner.Plan.Start).let { ported(it.configJson, it.socksPort) }
+            val config = (plan as StartPlanner.Plan.Start).let { ported(reapplyNetMergeXray(it.configJson), it.socksPort) }
             XrayController.start(config) || run {
                 Thread.sleep(SWAP_RETRY_MS)
                 XrayController.start(config)
@@ -2339,7 +2481,7 @@ class ZedVpnService : VpnService() {
         }
         swappingCore = true
         val started = try {
-            (plan as StartPlanner.Plan.Start).let { XrayController.start(ported(it.configJson, it.socksPort)) }
+            (plan as StartPlanner.Plan.Start).let { XrayController.start(ported(reapplyNetMergeXray(it.configJson), it.socksPort)) }
         } finally {
             swappingCore = false
         }
@@ -2373,7 +2515,7 @@ class ZedVpnService : VpnService() {
         }
         swappingCore = true
         val started = try {
-            (plan as StartPlanner.Plan.Start).let { XrayController.start(ported(it.configJson, it.socksPort)) }
+            (plan as StartPlanner.Plan.Start).let { XrayController.start(ported(reapplyNetMergeXray(it.configJson), it.socksPort)) }
         } finally {
             swappingCore = false
         }
@@ -2774,6 +2916,7 @@ class ZedVpnService : VpnService() {
         // Front/Xray first: while they run, a dead engine SOCKS makes
         // Xray flood app/dns EOF errors for the whole teardown.
         XrayController.stop()
+        NetMergeController.stop(this)
         FrontCore.stop()
         ZepTunCore.stop()
         HevTunCore.stop()

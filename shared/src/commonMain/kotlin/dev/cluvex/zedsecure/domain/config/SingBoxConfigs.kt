@@ -367,6 +367,19 @@ object SingBoxConfigs {
         }
         val newDns = JsonObject(buildMap<String, JsonElement> {
             dns?.let { putAll(it) }
+            // A dns.hosts pin must not resolve an adult name around
+            // the family resolver (same strip as the Xray builders).
+            (dns?.get("hosts") as? JsonObject)?.let { hosts ->
+                put(
+                    "hosts",
+                    JsonObject(
+                        hosts.filterKeys {
+                            !AdultBlock.matches(it) &&
+                                !it.equals(AdultBlock.FAMILY_DOH_HOST, ignoreCase = true)
+                        },
+                    ),
+                )
+            }
             if (ipv6Rejected) {
                 put("rules", buildJsonArray {
                     add(buildJsonObject {

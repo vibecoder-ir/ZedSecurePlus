@@ -286,6 +286,8 @@ internal fun PixelHome(
                                     )
                                 }
                             }
+                            Spacer(Modifier.height(8.dp))
+                            NetMergeHomeCard()
                             Spacer(Modifier.height(6.dp))
                         }
                     }

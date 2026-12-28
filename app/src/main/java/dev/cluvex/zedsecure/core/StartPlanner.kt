@@ -112,8 +112,36 @@ class StartPlanner(context: Context) {
         } catch (e: Exception) {
             return Plan.Failure(messageFor(e))
         }
-        val profile = (shape as? ConfigRepository.AetherShape.Replaced)?.profile ?: opened
+        var profile = (shape as? ConfigRepository.AetherShape.Replaced)?.profile ?: opened
         val aetherChain = shape as? ConfigRepository.AetherShape.Chained
+        dev.cluvex.zedsecure.domain.config.AdultBlock.logRouting()
+        // Adult block is always on in every mode. The platform
+        // (system) IKEv2 VPN has no domain-routing layer and its
+        // profile API cannot pin DNS servers, so the gateway's
+        // unfiltered DNS would be the only resolver and no adult
+        // rule could run. Force the sing-box form (adult reject +
+        // family DoH via guardForDevice) whenever it is usable;
+        // when it is not (certificate auth with only a KeyChain
+        // alias, no PEM), fail closed instead of connecting
+        // unfiltered.
+        if (aetherChain == null && profile.isSystemIkev2) {
+            val ikev2 = profile.ikev2Settings()
+            if (ikev2 == null || !ikev2.copy(engine = Ikev2Engine.SING_BOX).isValid) {
+                LogBus.append(
+                    "E/AdultBlock stage=ikev2 system engine cannot enforce the " +
+                        "always-on adult block and the sing-box form is unusable " +
+                        "(certificate auth needs PEM material); refusing to connect unfiltered",
+                )
+                return Plan.Failure(
+                    appContext.getString(R.string.ikev2_adult_block_needs_singbox),
+                )
+            }
+            LogBus.append(
+                "I/AdultBlock stage=ikev2 forced sing-box engine " +
+                    "(system IKEv2 cannot enforce the always-on adult block)",
+            )
+            profile = profile.runnable(forceSingBoxIkev2 = true)
+        }
         // Per-app lanes are resolved before every early return (IKEv2
         // included): assignments with a main profile that cannot host
         // lanes fail closed here, never silently ride the default.
@@ -134,9 +162,9 @@ class StartPlanner(context: Context) {
             }
             is LanePlan.Ok -> activeLanes = lanePlan.lanes
         }
-        if (aetherChain == null) {
-            profile.ikev2Settings()?.let { return Plan.Ikev2(profile.name, it) }
-        }
+        // No Plan.Ikev2 return: a system-IKEv2 profile was forced
+        // onto sing-box above (or refused), so ikev2Settings() is
+        // null here by construction.
         // Stealth/WStunnel cannot take an upstream proxy: the wstunnel
         // core has no such setting and the wrapper itself is the bypass,
         // so aetherShape deliberately leaves it alone/direct even when

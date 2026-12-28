@@ -128,6 +128,8 @@ fun ConnectionInfoPill(
                         stringResource(Res.string.info_location),
                         listOfNotNull(info.city, info.country).joinToString(", ").ifBlank { null },
                     )
+                    Spacer(Modifier.size(10.dp))
+                    NetMergeNetworksSection()
                     Spacer(Modifier.size(4.dp))
                     Row(
                         Modifier.fillMaxWidth(),

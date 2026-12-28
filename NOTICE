@@ -442,3 +442,16 @@ WireGuard account is registered at runtime (wgcf-style mechanism,
 reimplemented in this repository) and used through AmneziaWG junk
 packets. Amnezia and Cloudflare are trademarks of their owners;
 this project is not affiliated with or endorsed by either.
+
+net-merge (approach)
+--------------------
+Source: net-merge/android
+License: MIT
+
+No net-merge code is shipped. Its approach — requestNetwork per
+transport to keep Wi-Fi and cellular up at once, pinning each
+outgoing socket to one network (android_setsocknetwork /
+Network.bindSocket), and a weighted per-connection SOCKS5
+balancer — was studied and reimplemented in pure Kotlin in
+NetMergeController/NetMergeConfig (no Go/gVisor core). See
+docs/net-merge.md.

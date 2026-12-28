@@ -224,6 +224,10 @@ fun GlassHome(
                 onToggle = onToggleConnection,
             )
 
+            dev.cluvex.zedsecure.ui.home.NetMergeHomeCard(
+                Modifier.padding(horizontal = 16.dp),
+            )
+            Spacer(Modifier.height(12.dp))
             if (card) {
                 ConnectionCard(
                     live = live,

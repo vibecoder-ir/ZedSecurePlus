@@ -146,6 +146,8 @@ internal fun PixelDetailsPanel(
         }
         Spacer(Modifier.height(TileGap))
         AddressTile(info, refreshLabel, onRefreshPlace, Modifier.fillMaxWidth())
+        Spacer(Modifier.height(12.dp))
+        NetMergeNetworksSection()
     }
 }
 

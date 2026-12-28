@@ -641,6 +641,7 @@
     <string name="ikev2_ca_invalid">The CA certificate could not be read. Import it again, or clear it to use the system store.</string>
     <string name="ikev2_blocked_by_always_on">Another app owns the always-on VPN, or VPN lockdown is enabled. Clear it in Settings › Network › VPN.</string>
     <string name="ikev2_failed_generic">IKEv2 failed to start</string>
+    <string name="ikev2_adult_block_needs_singbox">Adult-content blocking is always on, and the system IKEv2 engine cannot enforce it. Set this server\'s engine to sing-box (certificate auth needs PEM material) to connect.</string>
     <string name="ikev2_ike_error">The gateway rejected the connection. Check the credentials, identity and certificate.</string>
     <string name="ikev2_err_auth">The server refused the login. Check the username and password. If the server uses its own certificate, add its CA certificate to the profile.</string>
     <string name="ikev2_err_proposal">This phone and the server share no encryption settings. Android offers AES with SHA-2 and DH group 14 or higher, so a server that only allows SHA-1 or modp1024 cannot be reached with it.</string>

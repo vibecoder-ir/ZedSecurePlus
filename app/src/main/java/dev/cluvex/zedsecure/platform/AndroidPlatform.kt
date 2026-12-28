@@ -231,6 +231,8 @@ class AndroidPlatform(
 
     override val supportsPerAppProxy: Boolean get() = true
 
+    override val supportsNetMerge: Boolean get() = true
+
     override fun lanIpv4Addresses(): List<String> = LanAddresses.ipv4()
 
     // PackageManager enumeration is slow on a full phone and the

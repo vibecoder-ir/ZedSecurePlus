@@ -621,6 +621,8 @@ fun HomeScreen(
                     personalization = personalization,
                 )
                 Spacer(Modifier.height(if (compact) 8.dp else 14.dp))
+                NetMergeHomeCard()
+                Spacer(Modifier.height(if (compact) 8.dp else 14.dp))
                 when (connectStyle) {
                     ConnectButtonStyle.Hero -> Unit
                     ConnectButtonStyle.Pill -> ConnectButton(

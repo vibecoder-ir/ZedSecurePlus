@@ -286,6 +286,8 @@ class SettingsRepository(context: Context) {
             detectServerLocation = prefs.getBoolean("detect_server_location", d.detectServerLocation),
             localProxyAuth = prefs.getBoolean("local_proxy_auth", d.localProxyAuth),
             reconnectOnNetworkChange = prefs.getBoolean("reconnect_on_network_change", d.reconnectOnNetworkChange),
+            netMergeEnabled = prefs.getBoolean("net_merge_enabled", d.netMergeEnabled),
+            netMergeSplitEvenly = prefs.getBoolean("net_merge_split_evenly", d.netMergeSplitEvenly),
 
             // Legacy/plaintext AI keys are re-sealed under the device
             // key store on load and persisted immediately.
@@ -532,6 +534,8 @@ class SettingsRepository(context: Context) {
             putBoolean("detect_server_location", s.detectServerLocation)
             putBoolean("local_proxy_auth", s.localProxyAuth)
             putBoolean("reconnect_on_network_change", s.reconnectOnNetworkChange)
+            putBoolean("net_merge_enabled", s.netMergeEnabled)
+            putBoolean("net_merge_split_evenly", s.netMergeSplitEvenly)
             putString("ai_settings", aiJson.encodeToString(AiSettings.serializer(), s.ai))
         }.apply()
     }

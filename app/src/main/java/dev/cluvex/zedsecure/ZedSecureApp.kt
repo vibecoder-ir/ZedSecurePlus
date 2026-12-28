@@ -37,6 +37,10 @@ class ZedSecureApp : Application(), SingletonImageLoader.Factory {
                 ?.cancel(dev.cluvex.zedsecure.core.VpnNotifications.NOTIFICATION_ID)
         }
         runCatching { dev.cluvex.zedsecure.core.Ikev2Controller.reconcileAtLaunch(this) }
+        // Passive wifi/cellular presence for the home net-merge
+        // card. registerNetworkCallback only — never requests a
+        // network, so it cannot keep cellular awake by itself.
+        runCatching { dev.cluvex.zedsecure.core.NetMergeProbe.start(this) }
     }
 
     override fun newImageLoader(context: PlatformContext): ImageLoader =

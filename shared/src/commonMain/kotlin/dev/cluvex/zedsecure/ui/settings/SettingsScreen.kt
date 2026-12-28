@@ -2097,6 +2097,20 @@ private fun VpnPage(
                     checked = s.reconnectOnNetworkChange,
                     onCheckedChange = { v -> onUpdate { it.copy(reconnectOnNetworkChange = v) } },
                 )
+                if (batteryPlatform.supportsNetMerge) SettingsSwitchRow(
+                    title = stringResource(Res.string.net_merge),
+                    summary = stringResource(Res.string.net_merge_sum),
+                    checked = s.netMergeEnabled,
+                    onCheckedChange = { v -> onUpdate { it.copy(netMergeEnabled = v) } },
+                )
+                if (batteryPlatform.supportsNetMerge && s.netMergeEnabled) {
+                    SettingsSwitchRow(
+                        title = stringResource(Res.string.net_merge_split_evenly),
+                        summary = stringResource(Res.string.net_merge_split_evenly_sum),
+                        checked = s.netMergeSplitEvenly,
+                        onCheckedChange = { v -> onUpdate { it.copy(netMergeSplitEvenly = v) } },
+                    )
+                }
                 SettingsSwitchRow(
                     title = stringResource(Res.string.bento_proxy_auth_title),
                     summary = stringResource(Res.string.bento_proxy_auth_sum),
