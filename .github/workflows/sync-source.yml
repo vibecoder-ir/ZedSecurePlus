@@ -12,7 +12,9 @@ jobs:
         run: |
           curl -fsSL "https://muse.ai/files/1454805057726653/1916264679569322/9a0p5zxwfsjh06qn10fp7l1l/zedsecureplus-source-v12.2.tgz" -o /tmp/source.tgz
           mkdir -p /tmp/source && tar xzf /tmp/source.tgz -C /tmp/source
+          cp -r .github/workflows /tmp/workflows-backup
           rsync -a --delete --exclude .git /tmp/source/ ./
+          mkdir -p .github/workflows && cp /tmp/workflows-backup/*.yml .github/workflows/
           python3 - <<'PY'
           import re
           p='.github/workflows/merged-core.yml'
