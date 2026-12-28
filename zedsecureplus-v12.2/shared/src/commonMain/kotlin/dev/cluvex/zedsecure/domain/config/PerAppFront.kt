@@ -1,0 +1,301 @@
+package dev.cluvex.zedsecure.domain.config
+
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+
+/**
+ * Per-app config routing front, wired in ZedVpnService.startXrayWithPerAppFront.
+ *
+ * Why sing-box in front: hev-socks5-tunnel is a prebuilt .so whose FlowCheck
+ * callback only answers allow/deny for the single SOCKS upstream, so it can
+ * never pick a different config per app. libbox already runs in this app
+ * (SingBoxEngine) with PlatformInterface.findConnectionOwner implemented, and
+ * sing-box route rules match `package_name` natively (already used for the
+ * BLOCKED_APP guard in SingBoxConfigs.guardForDevice).
+ *
+ * Shape: sing-box owns the TUN. Each assigned profile gets a loopback SOCKS
+ * outbound to a dedicated Xray inbound (XrayJsonBuilder.BuildOptions
+ * .appInbounds, pinned by an inboundTag routing rule to that profile's
+ * ruleOutbounds entry). Unassigned apps go to the default Xray SOCKS
+ * inbound: for a plain Xray main that is the main config itself; for an
+ * engine main (Aether/Firefox/Lantern/Geph/Psiphon/Tor/SSH/DNS-tunnel/
+ * Apps Script/MasterDNS/Rakhsh, and cross-chain inners) it is the
+ * Xray engine front whose proxy outbound dials the main engine's local
+ * SOCKS, with the same lane inbounds baked in. SNI-spoof/WStunnel mains
+ * are Xray configs with lane inbounds already baked. A sing-box main
+ * instead gets the lane outbounds/rules merged into its own config
+ * ([mergeIntoSingBoxMain]) and a lane-only Xray front beside it.
+ * Only system-VPN-only mains (OpenConnect, system IKEv2 — no local
+ * SOCKS to route the default lane through) cannot host lanes.
+ *
+ * DNS: deliberately no hijack-dns. DNS packets are ordinary flows, so the
+ * package rule sends each app's DNS through its own config's Xray inbound,
+ * where the existing localDns routing handles it. Hijacking in sing-box
+ * would resolve every app's DNS through the default config (leak/mismatch).
+ */
+object PerAppFront {
+
+    /** One assigned profile: packages that use it + its Xray inbound port. */
+    data class Lane(val profileId: String, val packages: List<String>, val xrayPort: Int, val enginePort: Int = 0) {
+        val outboundTag: String get() = "app-$profileId"
+        val inboundTag: String get() = "app-in-$profileId"
+    }
+
+    const val DEFAULT_TAG = "app-default"
+
+    /**
+     * Lane inbound ports live in 24100..25099: clear of every
+     * [LocalPorts] slot (<=10961) and below the ephemeral range, so a
+     * lane port never collides with another engine's loopback port.
+     */
+    const val LANE_PORT_BASE = 24100
+    const val LANE_PORT_SPAN = 1000
+
+    /**
+     * Deterministic lane port for [profileId]: FNV-1a over the id, so
+     * StartPlanner (building the Xray config with the lane inbounds),
+     * ZedVpnService (rebuilding the lanes on CMD_START, where the UI
+     * start path never handed them over) and a network-change rebuild
+     * all derive the SAME port for the same profile — the sing-box
+     * front can never point at a stale port after a core swap.
+     * Collisions between lanes probe forward (wrapping inside the
+     * range) past [taken]; allocation order is profileId-sorted in
+     * [lanes], so the result is stable for a given assignment set.
+     */
+    fun lanePort(profileId: String, taken: Set<Int> = emptySet()): Int {
+        var hash = 0x811c9dc5.toInt()
+        for (ch in profileId) {
+            hash = hash xor ch.code
+            hash *= 0x01000193
+        }
+        val start = (hash and Int.MAX_VALUE) % LANE_PORT_SPAN
+        for (step in 0 until LANE_PORT_SPAN) {
+            val port = LANE_PORT_BASE + (start + step) % LANE_PORT_SPAN
+            if (port !in taken) return port
+        }
+        return LANE_PORT_BASE + start
+    }
+
+    /**
+     * Group package->profileId assignments into lanes, each with its
+     * deterministic [lanePort]. Profiles the caller could not resolve
+     * to a standard link / custom JSON must be filtered out before
+     * this call (same limit as ruleOutbounds) — and the caller must
+     * fail closed on any assignment it filtered, never drop it here.
+     */
+    fun lanes(assignments: Map<String, String>): List<Lane> {
+        val taken = mutableSetOf<Int>()
+        val takenEngine = mutableSetOf<Int>()
+        return assignments.entries
+            .filter { it.key.isNotBlank() && it.value.isNotBlank() }
+            .groupBy({ it.value }, { it.key })
+            .entries
+            .sortedBy { it.key }
+            .map { (profileId, packages) ->
+                val port = lanePort(profileId, taken)
+                taken += port
+                val engine = enginePort(profileId, takenEngine)
+                takenEngine += engine
+                Lane(profileId, packages.sorted(), port, engine)
+            }
+    }
+
+    /** Deterministic local SOCKS port for a lane ENGINE profile
+     *  (Aether/Firefox/Lantern/... running beside the main Xray):
+     *  25100..26099, same FNV scheme as [lanePort]. Planner bakes it
+     *  into the lane socks outbound; the service starts the engine
+     *  on exactly this port. */
+    fun enginePort(profileId: String, taken: Set<Int> = emptySet()): Int {
+        var hash = 0x811c9dc5.toInt()
+        for (ch in profileId) {
+            hash = hash xor ch.code
+            hash *= 0x01000193
+        }
+        val start = (hash and Int.MAX_VALUE) % LANE_PORT_SPAN
+        for (step in 0 until LANE_PORT_SPAN) {
+            val port = 25100 + (start + step) % LANE_PORT_SPAN
+            if (port !in taken) return port
+        }
+        return 25100 + start
+    }
+
+    /**
+     * sing-box config JSON for the front. [defaultXrayPort] is the main
+     * SOCKS inbound. [auth] is presented on every SOCKS outbound
+     * (default + lanes): LocalProxyAuth.secureXray password-auths all
+     * loopback Xray socks inbounds, lane inbounds included, so the
+     * front must authenticate or every assigned app breaks. Defaults
+     * to the live session credentials; the caller must have begun
+     * LocalProxyAuth before building (ZedVpnService.startTunnel does).
+     * [ipv6] false still captures IPv6 (address + auto_route ::/0)
+     * and rejects it in routing — fail-closed instead of bypassing
+     * the VPN on a v6 network.
+     */
+    fun build(
+        lanes: List<Lane>,
+        defaultXrayPort: Int,
+        ipv6: Boolean = true,
+        auth: LocalProxyAuth.Credentials? = LocalProxyAuth.current,
+    ): String {
+        val root = buildJsonObject {
+            putJsonObject("log") { put("level", "info") }
+            putJsonObject("dns") {
+                // Only sing-box's own resolution; app DNS flows are routed
+                // per package below, never hijacked. Forced to Cloudflare
+                // for Families DoH (adult block, always on), detouring
+                // through the default Xray lane like everything else.
+                putJsonArray("servers") {
+                    SingBoxConfigs.familyDnsServers(detour = DEFAULT_TAG).forEach { add(it) }
+                }
+                put("final", AdultBlock.SINGBOX_DNS_TAG)
+                // IPv6 off: sing-box's own resolution must not hand
+                // back AAAA either. Hijacked app queries get an empty
+                // NODATA for AAAA/HTTPS/SVCB from applyAdultBlock.
+                if (!ipv6) put("strategy", "ipv4_only")
+            }
+            putJsonArray("inbounds") {
+                addJsonObject {
+                    put("type", "tun")
+                    put("tag", SingBoxConfigs.TUN_TAG)
+                    putJsonArray("address") {
+                        add(JsonPrimitive("172.19.0.1/30"))
+                        // Always: with auto_route this captures ::/0
+                        // even when IPv6 is off in settings; the
+                        // ip_version reject rule below then drops it
+                        // instead of letting it bypass the VPN.
+                        add(JsonPrimitive("fdfe:dcba:9876::1/126"))
+                    }
+                    put("auto_route", true)
+                    put("strict_route", true)
+                }
+            }
+            putJsonArray("outbounds") {
+                lanes.forEach { lane -> add(socksOutbound(lane.outboundTag, lane.xrayPort, auth)) }
+                add(socksOutbound(DEFAULT_TAG, defaultXrayPort, auth))
+            }
+            putJsonObject("route") {
+                putJsonArray("rules") {
+                    addJsonObject {
+                        put("inbound", SingBoxConfigs.TUN_TAG)
+                        put("action", "sniff")
+                    }
+                    // Adult block (always on): reject before any per-app
+                    // lane can claim the flow. The Xray lane behind it
+                    // applies the same rule again as its first rule.
+                    add(SingBoxConfigs.adultRule())
+                    lanes.forEach { lane ->
+                        addJsonObject {
+                            putJsonArray("package_name") { lane.packages.forEach { add(it) } }
+                            put("outbound", lane.outboundTag)
+                        }
+                    }
+                    if (!ipv6) {
+                        // IPv6 off: AAAA is suppressed at DNS, so apps
+                        // dial v4 into their lane. This reject is only
+                        // the backstop for literal/cached v6 from
+                        // unassigned apps — it must sit AFTER the lane
+                        // rules, or it kills assigned browsers before
+                        // their lane can claim the flow (v9 regression).
+                        addJsonObject {
+                            put("ip_version", 6)
+                            put("action", "reject")
+                        }
+                    }
+                }
+                put("final", DEFAULT_TAG)
+                put("auto_detect_interface", true)
+            }
+        }
+        return SingBoxJson.encode(root)
+    }
+
+    /** Main kinds that can never host lanes: system-VPN-only engines
+     *  with no local SOCKS endpoint for the default lane. Every other
+     *  kind (xray link/custom/chain/autoselect/doh-only, aether,
+     *  firefox, lantern, geph, psiphon, tor, ssh, dns_tunnel,
+     *  apps_script, master_dns, sni_spoof, ws_tunnel, sing_box,
+     *  cross_chain, rakhsh) reaches a local SOCKS/Xray front. */
+    val UNSUPPORTED_MAIN_KINDS = setOf("openconnect", "ikev2")
+
+    fun supportsMainKind(kind: String): Boolean = kind !in UNSUPPORTED_MAIN_KINDS
+
+    /**
+     * Sing-box main + lanes: merge lane SOCKS outbounds (to the lane
+     * Xray inbounds of the lane front running beside it) and package
+     * rules into the main sing-box config. Lane rules go right after
+     * the sniff/hijack-dns/package-guard prelude; guardForDevice then
+     * inserts the adult reject ahead of them. DNS stays hijacked into
+     * the main config's family resolver (adult-safe; lane apps do not
+     * get per-lane DNS on a sing-box main). Idempotent: existing lane
+     * outbounds/rules are replaced, never duplicated.
+     */
+    fun mergeIntoSingBoxMain(
+        json: String,
+        lanes: List<Lane>,
+        auth: LocalProxyAuth.Credentials? = LocalProxyAuth.current,
+    ): String {
+        if (lanes.isEmpty()) return json
+        val root = SingBoxJson.parse(json) as? JsonObject ?: return json
+        val laneTags = lanes.map { it.outboundTag }.toSet()
+        val outbounds = (root["outbounds"] as? JsonArray).orEmpty()
+            .filterNot { (it as? JsonObject)?.string("tag") in laneTags }
+        val route = root["route"] as? JsonObject
+        val rules = (route?.get("rules") as? JsonArray).orEmpty()
+            .filterNot { rule ->
+                val o = rule as? JsonObject ?: return@filterNot false
+                o.string("outbound") in laneTags && o["package_name"] != null
+            }
+        fun isPrelude(rule: JsonElement): Boolean {
+            val o = rule as? JsonObject ?: return false
+            if (o.string("action") == "sniff" || o.string("action") == "hijack-dns") return true
+            val packages = (o["package_name"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+            return packages == listOf(SingBoxConfigs.BLOCKED_APP) &&
+                o.string("action") == "reject"
+        }
+        val prelude = rules.takeWhile(::isPrelude)
+        val rest = rules.drop(prelude.size)
+        val laneRules = lanes.map { lane ->
+            buildJsonObject {
+                putJsonArray("package_name") { lane.packages.forEach { add(it) } }
+                put("outbound", lane.outboundTag)
+            }
+        }
+        val merged = JsonObject(buildMap<String, JsonElement> {
+            putAll(root)
+            put(
+                "outbounds",
+                JsonArray(outbounds + lanes.map { socksOutbound(it.outboundTag, it.xrayPort, auth) }),
+            )
+            put("route", JsonObject(buildMap<String, JsonElement> {
+                route?.let { putAll(it) }
+                put("rules", JsonArray(prelude + laneRules + rest))
+            }))
+        })
+        return SingBoxJson.encode(merged)
+    }
+
+    private fun JsonObject.string(key: String): String? =
+        (this[key] as? JsonPrimitive)?.contentOrNull
+
+    private fun socksOutbound(tag: String, port: Int, auth: LocalProxyAuth.Credentials?) = buildJsonObject {
+        put("type", "socks")
+        put("tag", tag)
+        put("server", "127.0.0.1")
+        put("server_port", port)
+        put("version", "5")
+        if (auth != null) {
+            put("username", auth.user)
+            put("password", auth.pass)
+        }
+    }
+}

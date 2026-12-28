@@ -1,0 +1,306 @@
+package dev.cluvex.zedsecure.domain.config
+
+sealed interface DeepLinkRequest {
+    data class Subscription(val url: String, val name: String?) : DeepLinkRequest
+
+    data class ConfigText(val text: String) : DeepLinkRequest
+
+    /**
+     * Plain-text config content from a file another app handed us
+     * (VIEW/SEND, e.g. a fake/broken .zsx). Same confirmation dialog
+     * as a deep link: nothing is imported or activated before the
+     * user accepts, and the preview shows count/hosts/protocols.
+     */
+    data class FileText(val text: String) : DeepLinkRequest
+}
+
+object DeepLinkParser {
+    val SCHEMES: Set<String> = setOf(
+        "zedsecure", "v2rayng", "hiddify", "sing-box", "clash", "clashmeta", "v2raytun", "streisand",
+        "happ", "vless", "vmess", "trojan", "ss", "hysteria", "hysteria2", "hy2", "wireguard",
+        "wg", "awg", "socks", "socks5", "snispoof",
+        "slipnet", "soar", "cottendns", "masterdns",
+    )
+
+    private val CONFIG_SCHEMES = setOf(
+        "vless", "vmess", "trojan", "ss", "hysteria", "hysteria2", "hy2", "wireguard", "wg", "awg", "socks", "socks5",
+        "snispoof", "slipnet", "soar", "cottendns", "masterdns",
+    )
+
+    private const val MAX_LENGTH = 64 * 1024
+
+    private val NAME_KEYS = listOf("name", "remarks", "remark", "title")
+
+    fun parse(uri: String): DeepLinkRequest? {
+        val link = uri.trim()
+        if (link.isEmpty() || link.length > MAX_LENGTH) return null
+        val sep = link.indexOf("://")
+        if (sep <= 0) return null
+        val scheme = link.substring(0, sep).lowercase()
+        if (scheme !in SCHEMES) return null
+        val rest = link.substring(sep + 3)
+        if (scheme in CONFIG_SCHEMES) return configText(link)
+
+        val rawFragment = rest.substringAfter('#', "").takeIf { it.isNotEmpty() }
+        val fragment = rawFragment?.let(::decode)
+        val beforeFragment = rest.substringBefore('#')
+        val action = beforeFragment.substringBefore('?').substringBefore('/').lowercase()
+        val query = beforeFragment.substringAfter('?', "")
+
+        return when (scheme) {
+            "zedsecure" -> when (action) {
+                "import", "sub", "subscription", "install-config", "install-sub" ->
+                    queryUrl(query)?.let { payload(it, queryName(query) ?: fragment, rawFragment) }
+                        ?: payload(rawRemainder(rest, "$action/"), queryName(query))
+
+                else -> if (ZedLink.isZedLink(link)) configText(link) else null
+            }
+            "v2rayng" -> when (action) {
+                "install-config", "install-sub" -> payload(queryUrl(query), queryName(query) ?: fragment, rawFragment)
+                else -> null
+            }
+            "hiddify" -> when (action) {
+                "import" -> payload(rawRemainder(rest, "import/"), null)
+                "install-config", "install-sub" -> payload(queryUrl(query), queryName(query) ?: fragment, rawFragment)
+                else -> null
+            }
+            "sing-box" -> when (action) {
+                "import-remote-profile" -> payload(queryUrl(query), queryName(query) ?: fragment, rawFragment)
+                else -> null
+            }
+            "clash", "clashmeta" -> when (action) {
+                "install-config" -> payload(queryUrl(query), queryName(query) ?: fragment, rawFragment)
+                else -> null
+            }
+            "v2raytun", "streisand", "happ" -> when (action) {
+                "import", "add" -> payload(rawRemainder(rest, "$action/"), null)
+                else -> null
+            }
+            else -> null
+        }
+    }
+
+    private fun payload(raw: String?, name: String?, rawFragment: String? = null): DeepLinkRequest? {
+        val value = raw?.trim()?.let(::decodeIfEncoded)?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (value.startsWith("http://", ignoreCase = true) || value.startsWith("https://", ignoreCase = true)) {
+            val url = value.substringBefore('#')
+            val label = name ?: value.substringAfter('#', "").takeIf { it.isNotEmpty() }?.let(::decode)
+            if (url.any(Char::isWhitespace) || url.length <= "https://".length) return null
+            return DeepLinkRequest.Subscription(url, label?.trim()?.takeIf { it.isNotEmpty() })
+        }
+
+        val config = if ('#' !in value && rawFragment != null) "$value#$rawFragment" else value
+        return configText(config)
+    }
+
+    private fun configText(text: String): DeepLinkRequest? {
+        val t = text.trim()
+        val readable = ConfigParser.isSupportedLink(t) && !t.startsWith("http", ignoreCase = true) ||
+            SniSpoofLink.isSniSpoofLink(t) || ZedLink.isZedLink(t)
+        return if (readable) DeepLinkRequest.ConfigText(t) else null
+    }
+
+    private fun queryUrl(query: String): String? {
+        if (query.isEmpty()) return null
+        val start = when {
+            query.startsWith("url=", ignoreCase = true) -> 4
+            else -> query.indexOf("&url=", ignoreCase = true).takeIf { it >= 0 }?.plus(5) ?: return null
+        }
+        val tail = query.substring(start)
+        val end = NAME_KEYS.mapNotNull { key -> tail.indexOf("&$key=", ignoreCase = true).takeIf { it >= 0 } }
+            .minOrNull() ?: tail.length
+        return tail.substring(0, end).takeIf { it.isNotEmpty() }
+    }
+
+    private fun queryName(query: String): String? {
+        for (key in NAME_KEYS) {
+            val marker = "$key="
+            val at = when {
+                query.startsWith(marker, ignoreCase = true) -> 0
+                else -> query.indexOf("&$marker", ignoreCase = true).takeIf { it >= 0 }?.plus(1) ?: continue
+            }
+            val value = query.substring(at + marker.length).substringBefore('&')
+            decode(value).trim().takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        return null
+    }
+
+    private fun rawRemainder(rest: String, prefix: String): String? {
+        if (!rest.startsWith(prefix, ignoreCase = true)) return null
+        return rest.substring(prefix.length).takeIf { it.isNotEmpty() }
+    }
+
+    private fun decodeIfEncoded(value: String): String {
+        val head = value.take(24)
+        return if (!head.contains("://") && head.contains("%3A", ignoreCase = true)) decode(value) else value
+    }
+
+    internal fun decode(value: String): String {
+        if ('%' !in value) return value
+        val bytes = ArrayList<Byte>(value.length)
+        var i = 0
+        while (i < value.length) {
+            val c = value[i]
+            if (c == '%' && i + 2 < value.length && value[i + 1].isHexDigit() && value[i + 2].isHexDigit()) {
+                bytes += value.substring(i + 1, i + 3).toInt(16).toByte()
+                i += 3
+            } else {
+                c.toString().encodeToByteArray().forEach { bytes += it }
+                i++
+            }
+        }
+        return bytes.toByteArray().decodeToString()
+    }
+
+    private fun Char.isHexDigit(): Boolean = this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'
+}
+
+data class DeepLinkPreview(
+
+    val name: String?,
+
+    val detail: String,
+) {
+    companion object {
+        fun of(request: DeepLinkRequest): DeepLinkPreview = when (request) {
+            is DeepLinkRequest.Subscription -> DeepLinkPreview(
+                name = request.name,
+                detail = request.url.substringAfter("://").substringBefore('/').substringBefore('?')
+                    .substringAfterLast('@'),
+            )
+            is DeepLinkRequest.ConfigText -> configPreview(request.text)
+            is DeepLinkRequest.FileText ->
+                filePreview(request.text) ?: DeepLinkPreview(null, "Config file")
+        }
+
+        /**
+         * Preview for plain-text file content, or null when the text
+         * holds nothing recognisable as a config (binary junk, random
+         * prose) so the caller can reject it without a dialog. Pure
+         * parsing only — importing still needs user confirmation.
+         * Detail is multi-line: count first, then protocol · host
+         * per entry (capped), so the user sees where traffic would go.
+         */
+        fun filePreview(text: String): DeepLinkPreview? {
+            if (text.isBlank() || '\u0000' in text) return null
+            val links = SubscriptionParser.extractLinks(text)
+            val rawLines = text.lineSequence()
+                .map { it.trim() }
+                .filter { "://" in it }
+                .toList()
+            val entries = links.ifEmpty { rawLines }
+            if (entries.isNotEmpty()) {
+                val shown = entries.take(8).map { entryLine(it) }
+                val more = entries.size - shown.size
+                val detail = buildString {
+                    append(entries.size).append(if (entries.size == 1) " config" else " configs")
+                    shown.forEach { append('\n').append(it) }
+                    if (more > 0) append('\n').append("+").append(more).append(" more")
+                }
+                return DeepLinkPreview(null, detail)
+            }
+            val trimmed = text.trim()
+            val kind = when {
+                trimmed.startsWith("{") || trimmed.startsWith("[") -> "JSON config"
+                "[Interface]" in text -> "WireGuard config"
+                "proxies:" in text -> "Clash config"
+                text.lineSequence().any { it.trim().startsWith("remote ") } -> "OpenVPN config"
+                else -> return null
+            }
+            val hosts = HOST_FIELD.findAll(text)
+                .map { it.groupValues[1].ifEmpty { it.groupValues[2] }.take(64) }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(8)
+                .toList()
+            val detail = buildString {
+                append("1 config · ").append(kind)
+                hosts.forEach { append('\n').append(it) }
+            }
+            return DeepLinkPreview(null, detail)
+        }
+
+        private val HOST_FIELD = Regex(
+            "\"(?:address|server|host)\"\\s*:\\s*\"([^\"]+)\"|" +
+                "^\\s*(?:server|Endpoint|remote)\\s*[:= ]\\s*([^\\s:,]+)",
+            RegexOption.MULTILINE,
+        )
+
+        private fun entryLine(link: String): String {
+            val parsed = runCatching { ConfigParser.parse(link) }.getOrNull()
+            if (parsed != null) return "${parsed.protocol.label} · ${parsed.address}:${parsed.port}"
+            val scheme = link.substringBefore("://").uppercase()
+            val authority = link.substringAfter("://")
+                .substringBefore('/').substringBefore('?').substringBefore('#')
+                .substringAfterLast('@').take(64)
+            return if (authority.isBlank()) scheme else "$scheme · $authority"
+        }
+
+        private fun configPreview(text: String): DeepLinkPreview {
+            ZedLink.parse(text)?.let { payload ->
+                return DeepLinkPreview(payload.name.takeIf { it.isNotBlank() }, sourceLabel(payload.source))
+            }
+            if (SniSpoofLink.isSniSpoofLink(text)) {
+                return DeepLinkPreview(SniSpoofLink.parse(text)?.first?.takeIf { it.isNotBlank() }, "SNI spoof")
+            }
+            if (AetherLink.handles(text)) {
+                val aether = AetherLink.parse(text)
+                return DeepLinkPreview(aether?.first?.takeIf { it.isNotBlank() }, aether?.second?.label ?: "Aether")
+            }
+            if (SingBoxLinks.handles(text)) {
+                val singBox = runCatching { SingBoxLinks.parse(text) }.getOrNull()
+                val server = singBox?.let { SingBoxJson.servers(it.fragment).firstOrNull() }
+                return DeepLinkPreview(
+                    name = singBox?.name?.takeIf { it.isNotBlank() },
+                    detail = server?.let { "${it.label} · ${it.address}:${it.port}" }
+                        ?: text.substringBefore("://").uppercase(),
+                )
+            }
+            if (DnsTunnelLink.handles(text)) {
+                val dns = DnsTunnelLink.parse(text)
+                return DeepLinkPreview(
+                    name = dns?.name?.takeIf { it.isNotBlank() },
+                    detail = when (dns) {
+                        is DnsTunnelLink.Parsed.Tunnel -> dns.settings.engineLabel
+                        is DnsTunnelLink.Parsed.Master -> "MasterDNS"
+                        null -> text.substringBefore("://").uppercase()
+                    },
+                )
+            }
+            val parsed = runCatching { ConfigParser.parse(text) }.getOrNull()
+            return DeepLinkPreview(
+                name = parsed?.remark?.takeIf { it.isNotBlank() },
+                detail = parsed?.let { c -> "${c.protocol.label} · ${c.address}:${c.port}" }
+                    ?: text.substringBefore("://").uppercase(),
+            )
+        }
+
+        private fun sourceLabel(source: ProfileSource): String = when (source) {
+            is ProfileSource.Psiphon -> "Psiphon"
+            is ProfileSource.DnsTunnel -> source.settings.engineLabel
+            is ProfileSource.Tor -> "Tor"
+            is ProfileSource.Lantern ->
+                if (source.serverTag.isBlank() || source.serverLabel.isBlank()) {
+                    "Lantern"
+                } else {
+                    "Lantern · ${source.serverLabel}"
+                }
+            is ProfileSource.Ssh -> "SSH"
+            is ProfileSource.MasterDns -> "MasterDNS"
+            is ProfileSource.OpenConnect -> "OpenConnect"
+            is ProfileSource.Ikev2 -> "IKEv2"
+            is ProfileSource.ProxyChain -> "Proxy chain"
+            is ProfileSource.CrossChain -> "Cross chain"
+            is ProfileSource.SniSpoof -> "SNI spoof"
+            is ProfileSource.AutoSelect -> "Auto-select"
+            is ProfileSource.SingBox -> "sing-box"
+            is ProfileSource.SingBoxConfig -> "sing-box config"
+            is ProfileSource.Aether -> "Aether"
+            is ProfileSource.WsTunnel -> if (source.settings.isStealth) "Stealth" else "WStunnel"
+            is ProfileSource.Geph -> "Geph"
+            is ProfileSource.Firefox -> "Firefox VPN"
+            is ProfileSource.AppsScript -> source.settings.label
+            is ProfileSource.Link, is ProfileSource.RawJson, is ProfileSource.Sealed -> "Config"
+        }
+    }
+}

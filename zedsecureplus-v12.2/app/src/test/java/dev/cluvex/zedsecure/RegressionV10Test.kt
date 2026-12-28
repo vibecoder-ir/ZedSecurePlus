@@ -1,0 +1,225 @@
+package dev.cluvex.zedsecure
+
+import dev.cluvex.zedsecure.data.assets.GeoAssets
+import dev.cluvex.zedsecure.domain.config.AdultBlock
+import dev.cluvex.zedsecure.domain.config.LocalProxyAuth
+import dev.cluvex.zedsecure.domain.config.PerAppFront
+import dev.cluvex.zedsecure.domain.config.SingBoxConfigs
+import dev.cluvex.zedsecure.domain.config.XrayJsonBuilder
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** v9 regressions from the A54 log 2026-12-28: per-app browsers dead
+ *  on ip_version=6 reject, Aether credential clobber, family DoH EOF. */
+class RegressionV10Test {
+
+    private fun parse(json: String): JsonObject =
+        Json.parseToJsonElement(json).jsonObject
+
+    private fun rulesOf(root: JsonObject): List<JsonObject> =
+        (root["route"]!!.jsonObject["rules"] as JsonArray).map { it.jsonObject }
+
+    @Test
+    fun perAppFrontIpv6OffSuppressesAaaaAndLanesBeforeReject() {
+        val json = SingBoxConfigs.guardForDevice(
+            PerAppFront.build(
+                PerAppFront.lanes(mapOf("com.android.chrome" to "p1")),
+                defaultXrayPort = 10808,
+                ipv6 = false,
+                auth = LocalProxyAuth.Credentials("u1", "p1"),
+            ),
+        )
+        val root = parse(json)
+        val dns = root["dns"]!!.jsonObject
+        assertEquals("ipv4_only", dns["strategy"]!!.jsonPrimitive.content)
+        val dnsRules = dns["rules"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(1, dnsRules.size)
+        assertEquals(
+            listOf("AAAA", "HTTPS", "SVCB"),
+            dnsRules[0]["query_type"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
+        assertEquals("predefined", dnsRules[0]["action"]!!.jsonPrimitive.content)
+        assertEquals("NOERROR", dnsRules[0]["rcode"]!!.jsonPrimitive.content)
+        // Family server dials the pinned IP with the hostname as TLS
+        // server_name (cert has no IP SANs; bare IP failed x509).
+        val servers = dns["servers"]!!.jsonArray.map { it.jsonObject }
+        val family = servers.first {
+            it["tag"]?.jsonPrimitive?.contentOrNull == AdultBlock.SINGBOX_DNS_TAG
+        }
+        assertEquals("1.1.1.3", family["server"]!!.jsonPrimitive.content)
+        assertEquals(
+            AdultBlock.FAMILY_DOH_HOST,
+            family["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content,
+        )
+
+        val rules = rulesOf(root)
+        fun idx(pred: (JsonObject) -> Boolean) = rules.indexOfFirst(pred)
+        val sniff = idx { it["action"]?.jsonPrimitive?.contentOrNull == "sniff" }
+        val hijack = idx { it["action"]?.jsonPrimitive?.contentOrNull == "hijack-dns" }
+        val adult = idx { it.containsKey("domain_keyword") }
+        val lane = idx {
+            (it["package_name"] as? JsonArray)
+                ?.any { p -> p.jsonPrimitive.content == "com.android.chrome" } == true
+        }
+        val v6Reject = idx {
+            it["ip_version"]?.jsonPrimitive?.contentOrNull == "6" &&
+                it["action"]?.jsonPrimitive?.contentOrNull == "reject"
+        }
+        assertTrue(sniff in 0 until hijack)
+        assertTrue(hijack < adult)
+        assertTrue(adult < lane)
+        assertTrue(lane < v6Reject)
+        // Lane outbound carries the session credential.
+        val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject }
+        assertTrue(outbounds.all { it["username"]?.jsonPrimitive?.contentOrNull == "u1" })
+    }
+
+    @Test
+    fun perAppFrontIpv6OnHasNoSuppression() {
+        val json = SingBoxConfigs.guardForDevice(
+            PerAppFront.build(
+                PerAppFront.lanes(mapOf("com.android.chrome" to "p1")),
+                defaultXrayPort = 10808,
+                ipv6 = true,
+                auth = null,
+            ),
+        )
+        val root = parse(json)
+        val dns = root["dns"]!!.jsonObject
+        assertFalse(dns.containsKey("rules"))
+        assertFalse(rulesOf(root).any {
+            it["ip_version"]?.jsonPrimitive?.contentOrNull == "6"
+        })
+    }
+
+    @Test
+    fun secureXrayPreservesEgressAccounts() {
+        val front = XrayJsonBuilder.buildEngineFront(
+            XrayJsonBuilder.EngineFront(
+                port = 10900,
+                egress = XrayJsonBuilder.EngineEgress(10910, "aUser", "aPass"),
+            ),
+        )
+        val out = LocalProxyAuth.secureXray(
+            front, LocalProxyAuth.Credentials("u1", "p1"),
+        )
+        val root = parse(out)
+        val inbounds = root["inbounds"]!!.jsonArray.map { it.jsonObject }
+        val egress = inbounds.first {
+            it["tag"]?.jsonPrimitive?.contentOrNull == "aether-egress"
+        }
+        val egressUsers = egress["settings"]!!.jsonObject["accounts"]!!.jsonArray
+            .map { it.jsonObject["user"]!!.jsonPrimitive.content }
+        // Aether's own credential survives; v11 no longer passwords
+        // internal inbounds (only main/lane inbounds are ours).
+        assertTrue("aUser" in egressUsers)
+        assertFalse("u1" in egressUsers)
+        // Engine outbound (to no-auth Aether bind) sends no credential.
+        val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject }
+        val proxy = outbounds.first {
+            it["tag"]?.jsonPrimitive?.contentOrNull == "proxy"
+        }
+        val settings = proxy["settings"]!!.jsonObject
+        assertFalse(settings.containsKey("user"))
+        assertFalse(settings.containsKey("pass"))
+        // Family DoH is hostname + hosts pin everywhere in the front
+        // (IP-literal URL failed x509: no IP SANs on the cert).
+        assertFalse(out.contains("https://1.1.1.3/dns-query"))
+        assertTrue(out.contains(AdultBlock.FAMILY_DOH))
+        assertTrue(out.contains(AdultBlock.FAMILY_DOH_HOST))
+    }
+
+    @Test
+    fun serverlessRawKeepsOwnDnsRuleAndFamilyHostnamePin() {
+        val raw = """
+        {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
+         "outbounds":[
+           {"tag":"proxy","protocol":"freedom","settings":{"domainStrategy":"AsIs"}},
+           {"tag":"direct","protocol":"freedom"},
+           {"tag":"block","protocol":"blackhole"}],
+         "dns":{"tag":"dns-module","queryStrategy":"UseIP",
+                "servers":[{"address":"https://dns.google/dns-query","tag":"remote"}]},
+         "routing":{"domainStrategy":"AsIs","rules":[
+           {"type":"field","inboundTag":["dns-module"],"outboundTag":"direct"},
+           {"type":"field","port":"443","outboundTag":"proxy"}]}}
+        """.trimIndent()
+        val out = XrayJsonBuilder.normalizeRawJson(
+            raw, options = XrayJsonBuilder.BuildOptions(enableIpv6 = false),
+        )
+        val root = parse(out)
+        val rules = (root["routing"]!!.jsonObject["rules"] as JsonArray)
+            .map { it.jsonObject }
+        // Adult rule first.
+        assertEquals(
+            AdultBlock.XRAY_BLOCK_TAG,
+            rules[0]["outboundTag"]!!.jsonPrimitive.content,
+        )
+        // Exactly one dns-module rule: the config's own (direct).
+        val dnsRules = rules.filter {
+            (it["inboundTag"] as? JsonArray)
+                ?.any { t -> t.jsonPrimitive.content == "dns-module" } == true
+        }
+        assertEquals(1, dnsRules.size)
+        assertEquals("direct", dnsRules[0]["outboundTag"]!!.jsonPrimitive.content)
+        val dns = root["dns"]!!.jsonObject
+        assertEquals("UseIPv4", dns["queryStrategy"]!!.jsonPrimitive.content)
+        val servers = dns["servers"]!!.jsonArray
+        assertTrue(servers.all {
+            val address = when (it) {
+                is JsonPrimitive -> it.content
+                else -> it.jsonObject["address"]!!.jsonPrimitive.content
+            }
+            address == "fakedns" || address == AdultBlock.FAMILY_DOH
+        })
+    }
+
+    @Test
+    fun serverlessRawWithoutDnsRuleGetsFamilyFreedom() {
+        val raw = """
+        {"inbounds":[{"tag":"socks-in","protocol":"socks","listen":"127.0.0.1","port":10808}],
+         "outbounds":[
+           {"tag":"proxy","protocol":"freedom"},
+           {"tag":"block","protocol":"blackhole"}],
+         "routing":{"rules":[{"type":"field","port":"443","outboundTag":"proxy"}]}}
+        """.trimIndent()
+        val out = XrayJsonBuilder.normalizeRawJson(raw)
+        val root = parse(out)
+        val outbounds = root["outbounds"]!!.jsonArray.map { it.jsonObject }
+        val family = outbounds.firstOrNull {
+            it["tag"]?.jsonPrimitive?.contentOrNull == "zed-family-dns-out"
+        }
+        assertTrue(family != null)
+        assertEquals("freedom", family!!["protocol"]!!.jsonPrimitive.content)
+        val rules = (root["routing"]!!.jsonObject["rules"] as JsonArray)
+            .map { it.jsonObject }
+        assertTrue(rules.any {
+            it["outboundTag"]?.jsonPrimitive?.contentOrNull == "zed-family-dns-out"
+        })
+    }
+
+    @Test
+    fun customAssetNamesWithSpacesAndPersianAreVisible() {
+        // v9 hid such files: sanitize rejected them and enumeration
+        // filtered them out, so an added file never appeared.
+        assertEquals("my geo.dat", GeoAssets.sanitizeCustomName("my geo.dat"))
+        assertEquals("فایل من.dat", GeoAssets.sanitizeCustomName("فایل من.DAT"))
+        assertEquals(
+            "geoip-only-cn-private.dat",
+            GeoAssets.sanitizeCustomName("geoip-only-cn-private.dat"),
+        )
+        assertEquals(
+            "psiphon_servers.dat",
+            GeoAssets.suggestedCustomName("psiphon_servers.dat", emptySet()),
+        )
+    }
+}

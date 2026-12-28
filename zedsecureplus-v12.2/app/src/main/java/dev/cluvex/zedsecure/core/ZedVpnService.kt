@@ -1,0 +1,3851 @@
+package dev.cluvex.zedsecure.core
+
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.VpnService
+import android.os.Build
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import dev.cluvex.zedsecure.core.AppLog as Log
+import dev.amirzr.flutter_v2ray_client.v2ray.core.HevTunCore
+import dev.cluvex.zedsecure.R
+import dev.cluvex.zedsecure.data.settings.SettingsRepository
+import dev.cluvex.zedsecure.domain.config.LocalPorts
+import dev.cluvex.zedsecure.domain.config.RoutingMigration
+import dev.cluvex.zedsecure.domain.model.AppSettings
+import dev.cluvex.zedsecure.domain.model.RulesetItem
+import dev.cluvex.zedsecure.domain.model.VpnBypassLan
+import dev.cluvex.zedsecure.domain.model.VpnInterfaceAddress
+import dev.cluvex.zedsecure.domain.config.XrayJsonBuilder
+import dev.cluvex.zedsecure.domain.config.effectiveLocalProxyPort
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+
+class ZedVpnService : VpnService() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var tun: ParcelFileDescriptor? = null
+    private var statsJob: Job? = null
+    private var notifSettingsJob: Job? = null
+    private var lastDownBps = 0L
+    private var lastUpBps = 0L
+    private var lastTotalDown = 0L
+    private var lastTotalUp = 0L
+    private var remark: String = ""
+    private val notifications by lazy { VpnNotifications(this) }
+
+    private var stage: VpnNotifications.Stage = VpnNotifications.Stage.Preparing
+
+    private var connectWhen: Long = 0L
+
+    private var showSpeed: Boolean = true
+    private var livePromotion: Boolean = true
+    private var bentoCard: Boolean = false
+    private var notifChip: dev.cluvex.zedsecure.domain.model.NotifChip =
+        dev.cluvex.zedsecure.domain.model.NotifChip.Speed
+    private var psiphon: PsiphonController? = null
+    private var dnsTunnel: DnsTunnelController? = null
+    private var masterDns: MasterDnsController? = null
+    private var tor: dev.cluvex.zedsecure.core.tor.TorController? = null
+    private var aether: AetherController? = null
+    private var outerAether: AetherController? = null
+    private var lantern: LanternController? = null
+    private var outerLantern: LanternController? = null
+    private var geph: GephController? = null
+    private var outerGeph: GephController? = null
+    private var firefox: FirefoxController? = null
+    private var outerFirefox: FirefoxController? = null
+    private var appsScript: AppsScriptController? = null
+    private var outerAppsScript: AppsScriptController? = null
+    private var ssh: SshController? = null
+    private var sniSpoof: SniSpoofController? = null
+    private var wsTunnel: WsTunnelController? = null
+    @Volatile private var rakhshStarted = false
+    private var rakhshConfigFile: java.io.File? = null
+
+    @Volatile
+    private var sniSpoofEdge: String? = null
+    private var openConnect: OpenConnectController? = null
+    private var singBox: SingBoxEngine? = null
+    private var perAppLanes: List<dev.cluvex.zedsecure.domain.config.PerAppFront.Lane> = emptyList()
+
+    private var singBoxLastUp = 0L
+    private var singBoxLastDown = 0L
+    private var kind: String = VpnManager.KIND_XRAY
+    private var engineName: String = dev.cluvex.zedsecure.domain.config.VpnProfile.ENGINE_XRAY
+
+    private var outerPsiphon: PsiphonController? = null
+    private var outerTor: dev.cluvex.zedsecure.core.tor.TorController? = null
+    private var outerSsh: SshController? = null
+    private var outerDnsTunnel: DnsTunnelController? = null
+    private var outerMasterDns: MasterDnsController? = null
+
+    // Domain/IP kill switch blocklist-only mode (main VPN off).
+    @Volatile private var blocklistOnly = false
+    @Volatile private var suppressBlocklistResume = false
+
+    // Lazy per-app lane engines (see LazyLanePolicy).
+    private var lazyLaneEngines: List<StartPlanner.LaneEngine> = emptyList()
+    private val lazyLaneStates =
+        java.util.concurrent.ConcurrentHashMap<String, dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState>()
+    private val lazyLaneLastSeen = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private var lazyLaneJob: Job? = null
+    @Volatile private var lazyForegroundPackage: String = ""
+    private var crossOuterKind: String? = null
+    private var crossInnerKind: String? = null
+    @Volatile private var carrierOnFront = false
+
+    @Volatile private var userStop = false
+    private var killSwitchEnabled = false
+
+    private var killSwitchActive = false
+
+    @Volatile private var reconnecting = false
+    private var geoReloadJob: Job? = null
+    private var holdWatch: android.net.ConnectivityManager.NetworkCallback? = null
+    private val holdNetworks = java.util.Collections.synchronizedSet(HashSet<android.net.Network>())
+    private var retryJob: Job? = null
+    private var attemptJob: Job? = null
+    @Volatile private var attemptStartedAt = 0L
+    private var retryDelayMs = RETRY_FIRST_MS
+
+    private var connected = false
+
+    private var proxyOnly = false
+    private var localAuth: dev.cluvex.zedsecure.domain.config.LocalProxyAuth.Credentials? = null
+
+    private var autoSelectSession = false
+    private var networkWatch: android.net.ConnectivityManager.NetworkCallback? = null
+    private var networkTypeWatch: android.net.ConnectivityManager.NetworkCallback? = null
+    private var underlyingWatch: android.net.ConnectivityManager.NetworkCallback? = null
+    @Volatile private var underlyingNetwork: android.net.Network? = null
+    private var underlyingJob: kotlinx.coroutines.Job? = null
+    private var networkTypeJob: Job? = null
+    @Volatile private var builtNetworkType: String? = null
+    @Volatile private var swappingCore = false
+
+    private val startLock = kotlinx.coroutines.sync.Mutex()
+
+    private var hevIpv4: String = VpnInterfaceAddress.Option2.ipv4Client
+    private var hevIpv6: String? = null
+    private var hevLogLevel: String = HevTunCore.DEFAULT_LOG_LEVEL
+    private var hevRwTimeout: String = HevTunCore.DEFAULT_RW_TIMEOUT
+
+    private var useZepTun: Boolean = true
+
+    private var appGuard: FlowGuard? = null
+
+    private var localProxyPort: Int = LocalPorts.XRAY_SOCKS
+
+    override fun attachBaseContext(base: Context) {
+        val tag = SettingsRepository.readLanguageTag(base)
+        super.attachBaseContext(dev.cluvex.zedsecure.core.platform.LocaleManager.wrap(base, tag))
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        current = this
+        VpnSocketGuard.service = this
+        notifications.createChannel()
+        watchScreen()
+
+        XrayController.warmUp(this)
+        XrayController.onCoreShutdown = { onTunnelFailed(null) }
+        FrontCore.onLost = { onTunnelFailed(null) }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastCommandId = startId
+        val command = intent?.getStringExtra(VpnManager.EXTRA_COMMAND)
+
+        if (command != VpnManager.CMD_STOP) {
+            val wentForeground = runCatching {
+                startInForeground(
+                    if (connected) connectedNotification(0, 0, 0, 0) else connectingNotification(),
+                )
+            }.isSuccess
+            if (!wentForeground) {
+                Log.w(TAG, "could not enter the foreground; standing down")
+                VpnManager.onError(getString(R.string.engine_missing_config))
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
+        when {
+            command == VpnManager.CMD_START -> {
+                val config = intent.getStringExtra(VpnManager.EXTRA_CONFIG)
+                    ?: intent.getStringExtra(VpnManager.EXTRA_CONFIG_PATH)?.let { path ->
+
+                        runCatching { java.io.File(path).let { f -> f.readText().also { f.delete() } } }
+                            .getOrNull()
+                    }
+                remark = intent.getStringExtra(VpnManager.EXTRA_REMARK).orEmpty()
+                val socksPort = intent.getIntExtra(VpnManager.EXTRA_SOCKS_PORT, LocalPorts.XRAY_SOCKS)
+                kind = intent.getStringExtra(VpnManager.EXTRA_KIND) ?: VpnManager.KIND_XRAY
+                engineName = intent.getStringExtra(VpnManager.EXTRA_ENGINE) ?: dev.cluvex.zedsecure.domain.config.VpnProfile.ENGINE_XRAY
+                proxyOnly = intent.getBooleanExtra(VpnManager.EXTRA_PROXY_ONLY, false)
+                if (config.isNullOrBlank()) {
+                    VpnManager.onError(getString(R.string.engine_missing_config))
+                    stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                if (Ikev2Controller.isActive) Ikev2Controller.stop(this)
+                // Single-VPN hand-off: blocklist TUN stops, main
+                // tunnel takes over with the list merged in routing.
+                stopBlocklistForHandoff()
+                refreshBrowserDialerMode()
+                resetSessionState()
+                stage = VpnNotifications.Stage.Preparing
+                startMark = stopRequests.get()
+                startInForeground(connectingNotification())
+                val startKind = kind
+                val startProxyOnly = proxyOnly
+                scope.launch {
+                    startLock.withLock {
+                        awaitTeardown()
+                        if (tun != null) stopEngines()
+                        // The UI/tile path hands over only the config
+                        // JSON — per-app lanes never travelled with it,
+                        // so the front never started and assigned apps
+                        // silently took the main config. Rebuild the
+                        // identical lanes here from current settings
+                        // (deterministic ports match the inbounds the
+                        // planner baked into the config); widget/boot/
+                        // always-on already set them from the plan.
+                        if (!startProxyOnly && !rebuildPerAppLanes(startKind, config)) {
+                            return@withLock
+                        }
+                        val laneEngines = if (startProxyOnly) emptyList()
+                            else runCatching { StartPlanner(this@ZedVpnService).laneEngines() }
+                                .getOrElse {
+                                    LogBus.append("E/PerApp: lane engine config failed: ${it.message}")
+                                    VpnManager.onError(getString(R.string.per_app_config_unresolvable))
+                                    stopEverything()
+                                    return@withLock
+                                }
+                        startLaneEngines(laneEngines) {
+                            startTunnel(config, socksPort, startKind)
+                        }
+                    }
+                }
+            }
+            command == VpnManager.CMD_START_BLOCKLIST -> startBlocklistOnly()
+            command == VpnManager.CMD_STOP_BLOCKLIST -> {
+                suppressBlocklistResume = true
+                if (blocklistOnly) {
+                    userStop = true
+                    stopEverything()
+                } else {
+                    stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            }
+            command == VpnManager.CMD_STOP -> { userStop = true; stopEverything() }
+
+            command == VpnManager.CMD_START_ACTIVE -> startActiveProfile(allowProxyOnly = true)
+
+            intent?.action == VpnService.SERVICE_INTERFACE -> startActiveProfile(allowProxyOnly = false)
+
+            intent == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isAlwaysOn ->
+                startActiveProfile(allowProxyOnly = false)
+            else -> stopEverything()
+        }
+        return START_STICKY
+    }
+
+    /**
+     * Browser dialer applies to the Xray engine with ws/xhttp transport only.
+     * The mode is read from the active profile and handed to XrayController,
+     * which arms/starts/stops the dialer around every core start/stop.
+     */
+    private fun refreshBrowserDialerMode(
+        profile: dev.cluvex.zedsecure.domain.config.VpnProfile? = runCatching {
+            (application as dev.cluvex.zedsecure.ZedSecureApp).container
+                .configRepository.activeProfile()
+        }.getOrNull(),
+    ) {
+        val transport = profile?.linkServer?.transport
+        val mode = if (transport?.network in setOf("ws", "xhttp")) {
+            dev.cluvex.zedsecure.core.dialer.BrowserDialerManager.Mode.from(
+                transport?.browserDialerMode,
+            )
+        } else {
+            null
+        }
+        dev.cluvex.zedsecure.core.dialer.BrowserDialerManager.requestedMode = mode
+        if (mode != null) Log.i(TAG, "browser dialer requested mode=${mode.value}")
+    }
+
+    private fun startActiveProfile(allowProxyOnly: Boolean) {
+        val state = VpnManager.status.value.state
+        if (state.isActive || state.isTransitioning) {
+            startInForeground(if (connected) connectedNotification(0, 0, 0, 0) else connectingNotification())
+            return
+        }
+        if (Ikev2Controller.isActive) Ikev2Controller.stop(this)
+        stopBlocklistForHandoff()
+        resetSessionState()
+        val container = (application as dev.cluvex.zedsecure.ZedSecureApp).container
+        val activeProfile = container.configRepository.activeProfile()
+        refreshBrowserDialerMode(activeProfile)
+        remark = activeProfile?.name.orEmpty()
+        kind = VpnManager.KIND_XRAY
+        engineName = activeProfile?.engineLabel ?: dev.cluvex.zedsecure.domain.config.VpnProfile.ENGINE_XRAY
+        proxyOnly = false
+        stage = VpnNotifications.Stage.Preparing
+        val mark = stopRequests.get()
+        startMark = mark
+
+        startInForeground(connectingNotification())
+        scope.launch {
+            val plan = StartPlanner(this@ZedVpnService).planActive(allowProxyOnly)
+            if (stopRequests.get() != mark) return@launch
+            when (plan) {
+                is StartPlanner.Plan.Start -> {
+                    if (!plan.proxyOnly && runCatching { prepare(this@ZedVpnService) != null }.getOrDefault(true)) {
+                        VpnManager.onError(getString(R.string.vpn_permission_denied))
+                        stopEverything()
+                        return@launch
+                    }
+                    VpnManager.onStarting(plan.remark)
+                    remark = plan.remark
+                    kind = plan.kind
+                    engineName = plan.engine
+                    proxyOnly = plan.proxyOnly
+                    perAppLanes = plan.perAppLanes
+                    startLaneEngines(plan.laneEngines) {
+                        startTunnel(plan.configJson, plan.socksPort, plan.kind)
+                    }
+                }
+                is StartPlanner.Plan.Ikev2 -> {
+                    VpnManager.onError(getString(R.string.engine_ikev2_needs_app))
+                    stopEverything()
+                }
+                is StartPlanner.Plan.Failure -> {
+                    VpnManager.onError(plan.message)
+                    stopEverything()
+                }
+            }
+        }
+    }
+
+    /** Domain/IP kill switch lists from settings (empty = off). */
+    private fun killSwitchLists(settings: AppSettings) =
+        if (!settings.domainKillSwitchEnabled) {
+            dev.cluvex.zedsecure.domain.config.DomainKillSwitch.Lists()
+        } else {
+            dev.cluvex.zedsecure.domain.config.DomainKillSwitch.listsOf(
+                settings.domainKillSwitchDomains,
+                settings.domainKillSwitchIps,
+            )
+        }
+
+    /**
+     * Blocklist-only mode: main VPN off, a local TUN rejects the
+     * listed domains/IPs and sends the rest direct. Android allows
+     * one VPN interface, so this never runs beside the main tunnel:
+     * starting the main VPN hands off (stopBlocklistForHandoff) and
+     * the list is merged into main routing instead. VpnManager is
+     * deliberately NOT marked connected — this is not the VPN.
+     */
+    private fun startBlocklistOnly() {
+        val settings = SettingsRepository(this).settings.value
+        val lists = killSwitchLists(settings)
+        if (lists.isEmpty) {
+            LogBus.append("I/KillSwitch: blocklist-only not started (disabled or empty list)")
+            stopForeground(Service.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        if (connected) {
+            LogBus.append(
+                "I/KillSwitch: main VPN already up; blocklist is merged into its routing, " +
+                    "no second TUN (Android allows one VPN interface)",
+            )
+            return
+        }
+        if (blocklistOnly) {
+            // List edited while running: restart with the new list.
+            LogBus.append("I/KillSwitch: restarting blocklist TUN with updated list")
+            blocklistOnly = false
+            runCatching { singBox?.stop() }
+            singBox = null
+            val held = tun
+            tun = null
+            runCatching { held?.close() }
+        }
+        if (runCatching { prepare(this) != null }.getOrDefault(true)) {
+            LogBus.append(
+                "E/KillSwitch: VPN permission not granted yet; open the app and allow " +
+                    "the VPN permission once, then the blocklist can run",
+            )
+            stopForeground(Service.STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
+        suppressBlocklistResume = false
+        blocklistOnly = true
+        remark = getString(R.string.domain_kill_switch)
+        engineName = "Blocklist"
+        kind = VpnManager.KIND_XRAY
+        val engine = SingBoxEngine(
+            service = this, session = remark, settings = settings,
+            onLog = { LogBus.append(it) },
+            onStopped = { reason ->
+                if (blocklistOnly) {
+                    LogBus.append("W/KillSwitch: blocklist TUN stopped: ${reason ?: "core stopped"}")
+                    blocklistOnly = false
+                    suppressBlocklistResume = true
+                    stopEverything()
+                }
+            },
+        )
+        singBox = engine
+        singBoxLastUp = 0L
+        singBoxLastDown = 0L
+        val config = dev.cluvex.zedsecure.domain.config.DomainKillSwitch
+            .blocklistOnlyConfig(lists, ipv6 = settings.enableIpv6)
+        LogBus.append(
+            "I/KillSwitch: blocklist-only TUN up, domains=${lists.domains.size} " +
+                "ips=${lists.ips.size}, rest direct",
+        )
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                engine.start(config)
+            } catch (e: Exception) {
+                Log.e(TAG, "blocklist-only front failed", e)
+                LogBus.append("E/KillSwitch: blocklist TUN failed to start: ${e.message}")
+                blocklistOnly = false
+                suppressBlocklistResume = true
+                stopEverything()
+            }
+        }
+    }
+
+    /** Main VPN is starting: the blocklist TUN must yield the single
+     *  VPN interface. The list itself is merged into main routing
+     *  via BuildOptions/sing-box merge, so blocking never lapses
+     *  into a fake state — only the carrier changes. */
+    private fun stopBlocklistForHandoff() {
+        if (!blocklistOnly) return
+        LogBus.append(
+            "I/KillSwitch: handing off blocklist TUN to the main VPN " +
+                "(list merged into main routing)",
+        )
+        blocklistOnly = false
+        runCatching { singBox?.stop() }
+        singBox = null
+        val held = tun
+        tun = null
+        runCatching { held?.close() }
+    }
+
+    /** After the main VPN stops (or fails), resume blocklist-only
+     *  mode when the feature is on. Never when the user explicitly
+     *  stopped the blocklist itself. */
+    /** True when blocklist-only mode should (re)start once the main
+     *  VPN is fully down. Teardown checks this too, so the service
+     *  is not destroyed before the resume runs. */
+    private fun blocklistResumePending(): Boolean {
+        if (suppressBlocklistResume || blocklistOnly || connected) return false
+        val settings = SettingsRepository(this).settings.value
+        return killSwitchLists(settings).isNotEmpty
+    }
+
+    private fun resumeBlocklistIfEnabled() {
+        if (!blocklistResumePending()) return
+        scope.launch {
+            awaitTeardown()
+            if (suppressBlocklistResume || blocklistOnly || connected) return@launch
+            if (VpnManager.status.value.state.isActive ||
+                VpnManager.status.value.state.isTransitioning
+            ) {
+                return@launch
+            }
+            LogBus.append("I/KillSwitch: resuming blocklist-only TUN")
+            startInForeground(connectingNotification())
+            startBlocklistOnly()
+        }
+    }
+
+    /**
+     * CMD_START lane rebuild (see onStartCommand). Fail-closed: an
+     * incompatible assignment, or a config whose lane inbounds do not
+     * match the rebuilt lanes (stale plan, profile/assignments changed
+     * between planning and starting), stops the start with a visible
+     * error instead of running assigned apps on the main config.
+     */
+    private fun rebuildPerAppLanes(kind: String, configJson: String): Boolean {
+        when (val lanePlan = StartPlanner(this).lanesForStart(kind)) {
+            is StartPlanner.LanePlan.Failure -> {
+                LogBus.append("E/PerApp: ${lanePlan.message}")
+                VpnManager.onError(lanePlan.message)
+                stopEverything()
+                return false
+            }
+            is StartPlanner.LanePlan.Ok -> perAppLanes = lanePlan.lanes
+        }
+        // Lane inbounds are baked into the handed config only for
+        // Xray-shaped mains (plain Xray, SNI/WStunnel wrappers,
+        // cross-chain inner). Engine/sing-box mains get their lane
+        // front built in this service, so there is nothing to match.
+        val bakedKinds = setOf(
+            VpnManager.KIND_XRAY, VpnManager.KIND_SNISPOOF,
+            VpnManager.KIND_WSTUNNEL, VpnManager.KIND_CROSS_CHAIN,
+        )
+        if (perAppLanes.isNotEmpty() && kind in bakedKinds &&
+            !configHasLaneInbounds(kind, configJson)
+        ) {
+            LogBus.append(
+                "E/PerApp: config has no matching lane inbounds for " +
+                    perAppLanes.joinToString { it.profileId + "@" + it.xrayPort } +
+                    "; refusing to run assigned apps on the main config",
+            )
+            VpnManager.onError(getString(R.string.per_app_config_unresolvable))
+            stopEverything()
+            return false
+        }
+        if (perAppLanes.isNotEmpty()) {
+            LogBus.append(
+                "I/PerApp: lanes rebuilt on CMD_START: " +
+                    perAppLanes.joinToString { it.profileId + "@" + it.xrayPort + "=" + it.packages.joinToString(",") },
+            )
+        }
+        return true
+    }
+
+    private fun configHasLaneInbounds(kind: String, configJson: String): Boolean = runCatching {
+        val root = JSONObject(configJson)
+        val xray = when (kind) {
+            VpnManager.KIND_SNISPOOF, VpnManager.KIND_WSTUNNEL ->
+                root.optJSONObject("xray") ?: return@runCatching false
+            VpnManager.KIND_CROSS_CHAIN -> {
+                // Inner engine mains build their lane front in the
+                // service; only an Xray inner carries baked inbounds.
+                val innerKind = root.optString("innerKind")
+                if (innerKind != VpnManager.KIND_XRAY) return@runCatching true
+                runCatching { JSONObject(root.optString("inner")) }
+                    .getOrNull() ?: return@runCatching false
+            }
+            else -> root
+        }
+        val inbounds = xray.optJSONArray("inbounds") ?: return@runCatching false
+        val portsByTag = buildMap {
+            for (i in 0 until inbounds.length()) {
+                val inbound = inbounds.optJSONObject(i) ?: continue
+                val tag = inbound.optString("tag")
+                if (tag.isNotBlank()) put(tag, inbound.optInt("port", -1))
+            }
+        }
+        perAppLanes.all { portsByTag[it.inboundTag] == it.xrayPort }
+    }.getOrDefault(false)
+
+    private fun startTunnel(configJson: String, socksPort: Int, kind: String) {
+        awaitTeardown()
+        if (sealed || stopRequests.get() != startMark) {
+            LogBus.append("I/Disconnect came before the tunnel started; not starting it")
+            VpnManager.onDisconnected(keepError = true)
+            return
+        }
+        // Geo files on disk before any core starts (config was planned
+        // after the same join in StartPlanner.plan; this covers a
+        // config planned before seeding finished — the core still
+        // loads geoip/geosite from the assets dir at runtime).
+        StartPlanner(this).ensureGeoSeeded()
+        val settings = SettingsRepository(this).settings.value
+        killSwitchEnabled = settings.killSwitch
+        userStop = false
+        killSwitchActive = false
+        connected = false
+        showSpeed = settings.speedInNotification
+        livePromotion = settings.liveNotification
+        notifChip = settings.notifChip
+        bentoCard = !settings.liveNotification && settings.notifStyle == dev.cluvex.zedsecure.domain.model.NotifStyle.Bento
+        val iface = settings.vpnInterfaceAddress
+        hevIpv4 = iface.ipv4Client
+        hevIpv6 = if (settings.enableIpv6) iface.ipv6Client else null
+        appGuard = if (proxyOnly) null else FlowGuard.forApps(this, settings)
+        useZepTun = settings.useZepTun && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && appGuard == null
+        if (settings.useZepTun && appGuard != null) {
+            LogBus.append("I/tun split tunneling is on, so hev carries the tunnel: zeptun cannot check which app opened a connection")
+        }
+        localProxyPort = settings.effectiveLocalProxyPort
+        hevLogLevel = settings.hevTunLogLevel.value
+        hevRwTimeout = settings.hevTunRwTimeout
+        // Begun before any front/lane config is built: secureXray
+        // password-auths every loopback Xray inbound (lane inbounds
+        // included) and the sing-box front presents these credentials
+        // on its SOCKS outbounds. With lanes active auth is forced on
+        // even if the local-proxy-auth setting is off — unauthenticated
+        // lane inbounds would let any app dial another app's config.
+        localAuth = if (!proxyOnly && (settings.localProxyAuth || perAppLanes.isNotEmpty())) {
+            localAuth ?: dev.cluvex.zedsecure.domain.config.LocalProxyAuth.begin()
+        } else {
+            dev.cluvex.zedsecure.domain.config.LocalProxyAuth.end()
+            null
+        }
+
+        if (proxyOnly) {
+            if (kind == VpnManager.KIND_XRAY) { startProxyOnly(configJson, socksPort); return }
+            if (kind in StartPlanner.PROXY_ENGINES) { startEngineProxyOnly(configJson, settings); return }
+            proxyOnly = false
+        }
+
+        if (kind == VpnManager.KIND_OPENCONNECT) { startOpenConnect(configJson, settings); return }
+
+        if (kind == VpnManager.KIND_SINGBOX) { startSingBox(configJson, settings); return }
+
+        // Per-app config routing: sing-box front owns the TUN and routes
+        // by package_name into per-config Xray inbounds. Fail closed:
+        // a front failure stops everything, never falls back to hev
+        // (assigned apps would silently take the default config).
+        if (perAppLanes.isNotEmpty() && kind == VpnManager.KIND_XRAY) {
+            startXrayWithPerAppFront(configJson, socksPort, settings); return
+        }
+
+        val dnsInChain = kind == VpnManager.KIND_DNS_TUNNEL || kind == VpnManager.KIND_MASTERDNS ||
+            (kind == VpnManager.KIND_CROSS_CHAIN && crossChainHasDnsTunnel(configJson))
+        val tunMtu = if (dnsInChain) 1280
+        else settings.vpnMtu.coerceIn(1000, 9000)
+
+        val bypassLan = shouldBypassLan(settings, configJson, kind)
+
+        val spoofBypassIp =
+            if (kind == VpnManager.KIND_SNISPOOF) sniSpoofEdgeIp(configJson) else null
+
+        sniSpoofEdge = spoofBypassIp
+        // Engine/SNI/WStunnel/cross-chain main + per-app lanes: the
+        // TUN is established here (fail-closed while the engine
+        // handshakes) with the sing-box front's own addresses, and
+        // the front later adopts this fd (SingBoxEngine providedTun).
+        val perAppFrontTun = perAppLanes.isNotEmpty()
+        val descriptor = try {
+            Builder().apply {
+                setSession(remark.ifBlank { "ZedSecure" })
+                setMtu(tunMtu)
+
+                if (perAppFrontTun) {
+                    addAddress("172.19.0.1", 30)
+                    addAddress("fdfe:dcba:9876::1", 126)
+                    addRoute("0.0.0.0", 0)
+                    addRoute("::", 0)
+                    applyPerAppFrontAppRules(settings)
+                } else {
+                addAddress(iface.ipv4Router, 30)
+                // IPv6 address + ::/0 capture ALWAYS, even with IPv6
+                // off in settings: otherwise v6 traffic bypasses the
+                // VPN entirely on a v6 network. With IPv6 off, hev/zep
+                // get no v6 client address (hevIpv6 stays null), so
+                // captured v6 is dropped in the stack — fail-closed,
+                // v4 untouched.
+                addAddress(iface.ipv6Router, 126)
+                addLanAwareRoutes(bypassLan, settings.enableIpv6, excludeIp = spoofBypassIp)
+                applyAppRules(settings)
+                }
+
+                // TUN DNS is always Cloudflare for Families, family
+                // only — user vpnDns/remoteDns servers after it would
+                // still be queried by the system resolver and resolve
+                // around the adult block. Port-53 flows are routed
+                // into the core (Xray localDns rule / engine-front
+                // DNS rule -> family DoH) when local DNS is on; when
+                // it is off they exit through the tunnel to these
+                // same family resolvers over plain DNS.
+                dev.cluvex.zedsecure.domain.config.AdultBlock.FAMILY_DNS_IPS
+                    .forEach { runCatching { addDnsServer(it) } }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) setMetered(false)
+            }.establish()
+        } catch (e: Exception) {
+            Log.e(TAG, "establish failed", e)
+            null
+        }
+        if (descriptor == null) {
+            VpnManager.onError(getString(R.string.engine_no_interface))
+            stopEverything()
+            return
+        }
+        val held = tun
+        tun = descriptor
+        if (held != null && held !== descriptor) runCatching { held.close() }
+        advance(VpnNotifications.Stage.Interface)
+
+        VpnManager.setActiveKind(kind)
+
+        when (kind) {
+            VpnManager.KIND_PSIPHON -> startPsiphon(configJson, descriptor, tunMtu)
+            VpnManager.KIND_DNS_TUNNEL -> startDnsTunnel(configJson, descriptor, tunMtu, settings)
+            VpnManager.KIND_MASTERDNS -> startMasterDns(configJson, descriptor, tunMtu, settings)
+            VpnManager.KIND_TOR -> startTor(settings, descriptor, tunMtu)
+            VpnManager.KIND_SSH -> startSsh(configJson, descriptor, tunMtu, settings)
+            VpnManager.KIND_SNISPOOF -> startSniSpoof(configJson, socksPort, descriptor, tunMtu)
+            VpnManager.KIND_CROSS_CHAIN -> startCrossChain(configJson, descriptor, tunMtu, settings)
+            VpnManager.KIND_AETHER -> startAether(configJson, descriptor, tunMtu)
+            VpnManager.KIND_LANTERN -> startLantern(descriptor, tunMtu, lanternTagOf(configJson))
+            VpnManager.KIND_GEPH -> startGeph(descriptor, tunMtu, configJson)
+            VpnManager.KIND_FIREFOX -> startFirefox(descriptor, tunMtu, configJson)
+            VpnManager.KIND_APPS_SCRIPT -> startAppsScript(descriptor, tunMtu, configJson)
+            VpnManager.KIND_WSTUNNEL -> startWsTunnel(configJson, socksPort, descriptor, tunMtu)
+            StartPlanner.KIND_RAKHSH -> startRakhsh(configJson, descriptor, tunMtu)
+            else -> startXray(configJson, socksPort, descriptor, tunMtu)
+        }
+    }
+
+    private fun startWsTunnel(configJson: String, socksPort: Int, descriptor: ParcelFileDescriptor, tunMtu: Int) {
+        scope.launch {
+            val wrapper = runCatching { JSONObject(configJson) }.getOrNull()
+            val xray = wrapper?.optJSONObject("xray")
+            val wsJson = wrapper?.optJSONObject("ws")?.toString()
+            val settings = wsJson?.let {
+                runCatching {
+                    kotlinx.serialization.json.Json.decodeFromString(
+                        dev.cluvex.zedsecure.domain.config.WsTunnelProfile.serializer(), it,
+                    )
+                }.getOrNull()
+            }
+            if (xray == null || settings == null) {
+                VpnManager.onError(getString(R.string.wstunnel_missing))
+                stopEverything(); return@launch
+            }
+            val controller = WsTunnelController(this@ZedVpnService)
+            wsTunnel = controller
+            advance(VpnNotifications.Stage.Engine)
+            val ready = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                controller.start(settings) && controller.awaitListening()
+            }
+            if (!ready) {
+                VpnManager.onError(getString(R.string.wstunnel_failed))
+                stopEverything(); return@launch
+            }
+            startXray(xray.toString(), socksPort, descriptor, tunMtu)
+        }
+    }
+
+    private fun startSniSpoof(configJson: String, socksPort: Int, descriptor: ParcelFileDescriptor, tunMtu: Int) {
+        scope.launch {
+            try {
+                val wrapper = JSONObject(configJson)
+                val xray = wrapper.getJSONObject("xray")
+                val sni = wrapper.getJSONObject("sni")
+                val fakeSni = sni.optString("fakeSni")
+                val cleanIp = sni.optString("cleanIp")
+
+                if (!SniSpoofController.rootAvailable()) {
+                    VpnManager.onError(getString(R.string.snispoof_needs_root))
+                    stopEverything(); return@launch
+                }
+
+                val orig = readProxyOutbound(xray)
+                if (orig == null) {
+                    VpnManager.onError(getString(R.string.engine_snispoof_no_outbound))
+                    stopEverything(); return@launch
+                }
+                val (realHost, realPort) = orig
+
+                val connectIp = sniSpoofEdge ?: cleanIp.ifBlank {
+                    runCatching { java.net.InetAddress.getByName(realHost).hostAddress }.getOrNull() ?: realHost
+                }
+                val listenPort = LocalPortPicker.pick(SNISPOOF_PORT)
+                val controller = SniSpoofController(this@ZedVpnService, "$connectIp:$realPort", fakeSni, listenPort)
+                sniSpoof = controller
+                if (!controller.start()) {
+                    VpnManager.onError(getString(R.string.snispoof_needs_root))
+                    stopEverything(); return@launch
+                }
+                writeProxyOutbound(xray, "127.0.0.1", listenPort)
+
+                val port = freePairFor(socksPort)
+                if (!XrayController.start(ported(xray.toString(), port))) {
+                    VpnManager.onError(coreStartError())
+                    stopEverything(); return@launch
+                }
+
+                if (perAppLanes.isEmpty() &&
+                    !bridge(descriptor, port, tunMtu, pipeline = true)
+                ) return@launch
+
+                if (!TunnelReadiness.verify(port, timeoutMs = 7_000, attempts = 4)) {
+                    val reason = if ((sniSpoof?.ackTimeouts ?: 0) > 0) {
+                        R.string.snispoof_no_ack
+                    } else {
+                        R.string.snispoof_no_traffic
+                    }
+                    VpnManager.onError(getString(reason))
+                    stopEverything(); return@launch
+                }
+                if (perAppLanes.isNotEmpty()) {
+                    startPerAppFront(
+                        port,
+                        SettingsRepository(this@ZedVpnService).settings.value,
+                        descriptor,
+                    )
+                    return@launch
+                }
+                VpnManager.activeSocksPort = port
+                finishConnected()
+            } catch (e: Exception) {
+                Log.e(TAG, "sni-spoof start failed", e)
+                VpnManager.onError(engineFailed(R.string.engine_failed_snispoof, e.message))
+                stopEverything()
+            }
+        }
+    }
+
+    private fun readProxyOutbound(xray: JSONObject): Pair<String, Int>? {
+        val ob = proxyOutbound(xray) ?: return null
+        val settings = ob.optJSONObject("settings") ?: return null
+        val node = settings.optJSONArray("vnext")?.optJSONObject(0)
+            ?: settings.optJSONArray("servers")?.optJSONObject(0) ?: settings
+        val host = node.optString("address").ifBlank { return null }
+        val port = node.optInt("port", 0).takeIf { it > 0 } ?: return null
+        return host to port
+    }
+
+    private fun writeProxyOutbound(xray: JSONObject, host: String, port: Int) {
+        val ob = proxyOutbound(xray) ?: return
+        val settings = ob.optJSONObject("settings") ?: return
+        val node = settings.optJSONArray("vnext")?.optJSONObject(0)
+            ?: settings.optJSONArray("servers")?.optJSONObject(0) ?: settings
+        node.put("address", host); node.put("port", port)
+    }
+
+    private fun proxyOutbound(xray: JSONObject): JSONObject? {
+        val arr = xray.optJSONArray("outbounds") ?: return null
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optString("tag") == "proxy") return o
+        }
+        return arr.optJSONObject(0)
+    }
+
+    private fun startSsh(
+        configJson: String,
+        descriptor: ParcelFileDescriptor?,
+        tunMtu: Int,
+        appSettings: AppSettings,
+    ) {
+        val sshProfile = try {
+            kotlinx.serialization.json.Json.decodeFromString(
+                dev.cluvex.zedsecure.domain.config.SshProfile.serializer(), configJson,
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "bad SSH config", e)
+            VpnManager.onError(getString(R.string.engine_invalid_config_ssh))
+            stopEverything(); return
+        }
+        scope.launch {
+            val controller = SshController(
+                profile = sshProfile,
+                cipher = appSettings.sshCipher,
+                compression = appSettings.sshCompression,
+                listenPort = LocalPorts.SSH,
+                maxListenPort = LocalPorts.SSH_MAX,
+            )
+            ssh = controller
+            val port = controller.start()
+            if (port < 0) {
+                VpnManager.onError(engineFailed(R.string.engine_failed_ssh, controller.lastError))
+                stopEverything(); return@launch
+            }
+            bridgeEngine(descriptor, port, tunMtu)
+        }
+    }
+
+    private fun startTor(
+        settings: AppSettings,
+        descriptor: ParcelFileDescriptor?,
+        tunMtu: Int,
+        preferredPort: Int = 0,
+    ) {
+        val bridged = java.util.concurrent.atomic.AtomicBoolean(false)
+        val torPort = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.TOR_SOCKS)
+        val controller = dev.cluvex.zedsecure.core.tor.TorController(
+            context = this,
+            settings = settings,
+            onBootstrapped = {
+                if (bridged.compareAndSet(false, true)) bridgeEngine(descriptor, torPort, tunMtu, onion = true)
+            },
+            onProgress = { pct -> LogBus.append("I/Tor bootstrap $pct%") },
+            onStopped = { reason ->
+                onTunnelFailed(reason)
+            },
+            socksPort = torPort,
+        )
+        tor = controller
+        if (!controller.start()) stopEverything() else armTorBootstrapDeadline(bridged)
+    }
+
+    private fun startDnsTunnel(
+        configJson: String,
+        descriptor: ParcelFileDescriptor?,
+        tunMtu: Int,
+        appSettings: AppSettings,
+    ) {
+        val dnsProfile = try {
+            kotlinx.serialization.json.Json.decodeFromString(
+                dev.cluvex.zedsecure.domain.config.DnsTunnelProfile.serializer(), configJson,
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "bad DNS-tunnel config", e)
+            VpnManager.onError(getString(R.string.engine_invalid_config_dnstunnel))
+            stopEverything(); return
+        }
+        val controller = DnsTunnelController(
+            dnsProfile,
+            listenPort = LocalPorts.DNS_TUNNEL,
+            maxListenPort = LocalPorts.DNS_TUNNEL_MAX,
+            // Process cores (soar/cottendns/slipstream/noizdns) exec
+            // from nativeLibraryDir and keep generated configs under
+            // filesDir/dnscore; dnstt/vaydns ignore both (zeddns AAR).
+            nativeLibDir = java.io.File(applicationInfo.nativeLibraryDir),
+            workDir = java.io.File(filesDir, "dnscore"),
+            onEncryptionMethodProven = { method ->
+                persistDnsTunnelMethod(dnsProfile, method)
+            },
+        )
+        dnsTunnel = controller
+        val port = controller.start()
+        if (port < 0) {
+            VpnManager.onError(engineFailed(R.string.engine_failed_dnstunnel, controller.lastError))
+            stopEverything(); return
+        }
+
+        val upstreamPort = if (dnsProfile.sshEnabled && dnsProfile.sshHost.isNotBlank()) {
+            val sshProfile = dev.cluvex.zedsecure.domain.config.SshProfile(
+                host = dnsProfile.sshHost,
+                port = dnsProfile.sshPort,
+                username = dnsProfile.sshUsername,
+                authType = dnsProfile.sshAuthType,
+                password = dnsProfile.sshPassword,
+                privateKey = dnsProfile.sshPrivateKey,
+                keyPassphrase = dnsProfile.sshKeyPassphrase,
+                hostKey = dnsProfile.sshHostKey,
+            )
+            val sshController = SshController(
+                profile = sshProfile,
+                cipher = appSettings.sshCipher,
+                compression = appSettings.sshCompression,
+                listenPort = LocalPorts.SSH_OVER_DNS,
+                maxListenPort = LocalPorts.SSH_OVER_DNS_MAX,
+                proxySocksHost = "127.0.0.1",
+                proxySocksPort = port,
+                proxySocksUser = dnsProfile.socksUser,
+                proxySocksPass = dnsProfile.socksPass,
+                through = dnsProfile.domain,
+            )
+            ssh = sshController
+            val sshPort = sshController.start()
+            if (sshPort < 0) {
+                VpnManager.onError(engineFailed(R.string.engine_failed_ssh_over_dns, sshController.lastError))
+                stopEverything(); return
+            }
+            Log.i(TAG, "DNS+SSH: SSH SOCKS on $sshPort (via DNS tunnel $port)")
+            sshPort
+        } else {
+            port
+        }
+
+        bridgeEngine(descriptor, upstreamPort, tunMtu, unreachable = R.string.dns_tunnel_unreachable)
+    }
+
+    private fun startMasterDns(
+        configJson: String,
+        descriptor: ParcelFileDescriptor?,
+        tunMtu: Int,
+        appSettings: AppSettings,
+    ) {
+        val profile = try {
+            kotlinx.serialization.json.Json.decodeFromString(
+                dev.cluvex.zedsecure.domain.config.MasterDnsProfile.serializer(), configJson,
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "bad MasterDNS config", e)
+            VpnManager.onError(getString(R.string.engine_invalid_config_masterdns))
+            stopEverything(); return
+        }
+
+        // Resolvers are per-config, stored on the profile itself.
+        val effective = profile
+        val controller = MasterDnsController(
+            effective, filesDir,
+            listenPort = LocalPorts.MASTER_DNS,
+            maxListenPort = LocalPorts.MASTER_DNS_MAX,
+            onEncryptionMethodProven = { method ->
+                persistMasterDnsMethod(profile, method)
+            },
+        )
+        masterDns = controller
+        val port = controller.startWithAutoMethod(
+            MASTERDNS_IDLE_TIMEOUT_MS, MASTERDNS_MAX_WAIT_MS,
+        )
+        if (port < 0) {
+            if (controller.stopped) return
+            VpnManager.onError(masterDnsError(controller))
+            stopEverything(); return
+        }
+        bridgeEngine(descriptor, port, tunMtu)
+    }
+
+    /** Auto-try proved a different CottenDNS encryption method:
+     *  save it on the matching stored profile so the next connect
+     *  uses it directly. */
+    private fun persistDnsTunnelMethod(
+        profile: dev.cluvex.zedsecure.domain.config.DnsTunnelProfile,
+        method: Int,
+    ) {
+        runCatching {
+            val repo = (application as dev.cluvex.zedsecure.ZedSecureApp).container.configRepository
+            val match = repo.profiles.value.firstOrNull { candidate ->
+                val s = candidate.dnsTunnelSettings()
+                s != null && s.engine == profile.engine && s.domain == profile.domain
+            } ?: return
+            repo.addDnsTunnel(
+                match.dnsTunnelSettings()!!.copy(encryptionMethod = method),
+                match.name,
+                match.id,
+            )
+            Log.i(TAG, "persisted cottendns encryption-method $method on profile ${match.name}")
+        }
+    }
+
+    private fun persistMasterDnsMethod(
+        profile: dev.cluvex.zedsecure.domain.config.MasterDnsProfile,
+        method: Int,
+    ) {
+        runCatching {
+            val repo = (application as dev.cluvex.zedsecure.ZedSecureApp).container.configRepository
+            val match = repo.profiles.value.firstOrNull { candidate ->
+                val s = candidate.masterDnsSettings()
+                s != null && s.domains == profile.domains
+            } ?: return
+            repo.addMasterDns(
+                match.masterDnsSettings()!!.copy(encryptionMethod = method),
+                match.name,
+                match.id,
+            )
+            Log.i(TAG, "persisted masterdns encryption-method $method on profile ${match.name}")
+        }
+    }
+
+    private fun masterDnsError(c: MasterDnsController): String = when (val f = c.failure) {
+        is MasterDnsController.Failure.NoUsableResolver ->
+            getString(R.string.masterdns_no_resolver, f.tried)
+        is MasterDnsController.Failure.SessionRefused ->
+            getString(R.string.masterdns_session_refused, f.usable, f.reason.ifBlank { "—" })
+        is MasterDnsController.Failure.Stalled ->
+            getString(R.string.masterdns_stalled, f.checked, f.total, f.usable)
+        is MasterDnsController.Failure.Other ->
+            getString(R.string.masterdns_failed_reason, f.reason.take(200))
+        null -> getString(R.string.masterdns_failed)
+    }
+
+    private fun startOpenConnect(configJson: String, appSettings: AppSettings) {
+        if (killSwitchLists(appSettings).isNotEmpty) {
+            // Honest limit: OpenConnect is system-VPN-only with no
+            // routing layer we can merge into. Never fake it.
+            LogBus.append(
+                "W/KillSwitch: domain/IP blocklist cannot be merged into an " +
+                    "OpenConnect main; it resumes when the VPN stops",
+            )
+        }
+        VpnManager.setActiveKind(kind)
+        val profile = try {
+            kotlinx.serialization.json.Json.decodeFromString(
+                dev.cluvex.zedsecure.domain.config.OpenConnectProfile.serializer(), configJson,
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "bad OpenConnect config", e)
+            VpnManager.onError(getString(R.string.engine_invalid_config_openconnect))
+            stopEverything(); return
+        }
+        val controller = OpenConnectController(
+            service = this,
+            profile = profile,
+            filesDir = filesDir,
+            onLog = { level, msg -> Log.println(if (level <= 0) Log.ERROR else Log.INFO, "OpenConnect", msg) },
+
+            configureBuilder = { b -> b.applyAppRules(appSettings, selfInTunnel = true) },
+
+            fallbackDns = appSettings.vpnDns.split(',', ' ').map { it.trim() }.filter { it.isNotEmpty() },
+            onUp = { finishConnected() },
+            onDown = { reason -> onTunnelFailed(reason) },
+        )
+        openConnect = controller
+        if (!controller.start()) stopEverything()
+    }
+
+    private fun startSingBox(configJson: String, appSettings: AppSettings) {
+        VpnManager.setActiveKind(kind)
+        advance(VpnNotifications.Stage.Engine)
+        val engine = SingBoxEngine(
+            service = this,
+            session = remark,
+            settings = appSettings,
+            onLog = { LogBus.append(it) },
+            onStopped = { reason -> onTunnelFailed(reason) },
+        )
+        singBox = engine
+        singBoxLastUp = 0L
+        singBoxLastDown = 0L
+        // Sing-box main + per-app lanes: lane rules/outbounds merge
+        // into the main config; a lane-only Xray front beside it
+        // serves the lane inbounds, its default/dns egress dialing
+        // the main config's local SOCKS (with localAuth, which
+        // secureSingBox puts on that inbound).
+        var mergedJson = configJson
+        if (perAppLanes.isNotEmpty()) {
+            val localPort = dev.cluvex.zedsecure.domain.config.SingBoxConfigs
+                .localPortOf(configJson)
+            if (localPort == null) {
+                LogBus.append("E/PerApp: sing-box main has no local SOCKS inbound for the lane front")
+                VpnManager.onError(getString(R.string.per_app_front_failed))
+                stopEverything(); return
+            }
+            val laneFront = runCatching {
+                StartPlanner(this).engineFront(
+                    localPort, udp = true, lanes = perAppLanes,
+                    authUser = localAuth?.user.orEmpty(),
+                    authPass = localAuth?.pass.orEmpty(),
+                )
+            }.onFailure { Log.e(TAG, "lane front could not be built", it) }.getOrNull()
+            val laneFrontPort = freePairFor(localProxyPort)
+            if (laneFront == null || !FrontCore.start(this, ported(laneFront, laneFrontPort))) {
+                VpnManager.onError(coreStartError(FrontCore.lastError))
+                stopEverything(); return
+            }
+            mergedJson = dev.cluvex.zedsecure.domain.config.PerAppFront
+                .mergeIntoSingBoxMain(configJson, perAppLanes, auth = localAuth)
+            LogBus.append(
+                "I/PerApp: sing-box main with lanes=" +
+                    perAppLanes.joinToString { it.profileId + "@" + it.xrayPort },
+            )
+        }
+        mergedJson = dev.cluvex.zedsecure.domain.config.DomainKillSwitch
+            .mergeIntoSingBox(mergedJson, killSwitchLists(appSettings))
+        val securedJson = localAuth?.let { dev.cluvex.zedsecure.domain.config.LocalProxyAuth.secureSingBox(mergedJson, it) } ?: mergedJson
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                engine.start(securedJson)
+            } catch (e: Exception) {
+                Log.e(TAG, "sing-box failed to start", e)
+                VpnManager.onError(engineFailed(R.string.engine_singbox_failed, e.message))
+                stopEverything()
+                return@launch
+            }
+            VpnManager.activeSocksPort = dev.cluvex.zedsecure.domain.config.SingBoxConfigs.localPortOf(configJson)
+            advance(VpnNotifications.Stage.Tunnel)
+            finishConnected()
+        }
+    }
+
+    private fun engineFailed(res: Int, reason: String?): String =
+        reason?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let { getString(R.string.engine_failed_with_reason, getString(res), it.take(240)) }
+            ?: getString(res)
+
+    private fun coreStartError(error: String? = XrayController.lastError): String {
+        val raw = error ?: return getString(R.string.core_start_failed)
+
+        Regex("failed to (?:check|load) code ([^ ]+) from ([^ :]+)").find(raw)?.let { m ->
+            return getString(R.string.core_geo_code_missing, m.groupValues[1], m.groupValues[2])
+        }
+
+        Regex("failed to open (geoip[^ :]*\\.dat|geosite[^ :]*\\.dat)").find(raw)?.let { m ->
+            return getString(R.string.core_geo_file_missing, m.groupValues[1])
+        }
+        return getString(R.string.core_start_failed_reason, raw.take(240))
+    }
+
+    private fun startEngineProxyOnly(configJson: String, settings: AppSettings) {
+        killSwitchEnabled = false
+        VpnManager.setActiveKind(kind)
+        val dns = kind == VpnManager.KIND_DNS_TUNNEL || kind == VpnManager.KIND_MASTERDNS
+        val mtu = if (dns) 1280 else settings.vpnMtu.coerceIn(1000, 9000)
+        when (kind) {
+            VpnManager.KIND_PSIPHON -> startPsiphon(configJson, null, mtu)
+            VpnManager.KIND_DNS_TUNNEL -> startDnsTunnel(configJson, null, mtu, settings)
+            VpnManager.KIND_MASTERDNS -> startMasterDns(configJson, null, mtu, settings)
+            VpnManager.KIND_TOR -> startTor(settings, null, mtu)
+            VpnManager.KIND_SSH -> startSsh(configJson, null, mtu, settings)
+            VpnManager.KIND_AETHER -> startAether(configJson, null, mtu)
+            VpnManager.KIND_LANTERN -> startLantern(null, mtu, lanternTagOf(configJson))
+            VpnManager.KIND_GEPH -> startGeph(null, mtu, configJson)
+            VpnManager.KIND_FIREFOX -> startFirefox(null, mtu, configJson)
+            VpnManager.KIND_APPS_SCRIPT -> startAppsScript(null, mtu, configJson)
+            StartPlanner.KIND_RAKHSH -> startRakhsh(configJson, null, mtu)
+        }
+    }
+
+    private fun startProxyOnly(configJson: String, socksPort: Int) {
+        killSwitchEnabled = false
+        VpnManager.setActiveKind(kind)
+        advance(VpnNotifications.Stage.Engine)
+        if (!XrayController.start(ported(configJson, socksPort))) {
+            VpnManager.onError(coreStartError())
+            stopEverything()
+            return
+        }
+        onXrayStarted()
+        VpnManager.activeSocksPort = socksPort
+        finishConnected()
+    }
+
+    private fun startXray(configJson: String, preferredPort: Int, descriptor: ParcelFileDescriptor, tunMtu: Int) {
+        if (perAppLanes.isNotEmpty()) {
+            startXrayWithPerAppFront(
+                configJson, preferredPort,
+                SettingsRepository(this).settings.value, descriptor,
+            )
+            return
+        }
+        val socksPort = freePairFor(preferredPort)
+        if (!XrayController.start(ported(configJson, socksPort))) {
+            VpnManager.onError(coreStartError())
+            stopEverything()
+            return
+        }
+        onXrayStarted()
+
+        if (!bridge(descriptor, socksPort, tunMtu, pipeline = true)) return
+        VpnManager.activeSocksPort = socksPort
+        finishConnected()
+    }
+
+    private fun startXrayWithPerAppFront(
+        configJson: String,
+        preferredPort: Int,
+        settings: AppSettings,
+        descriptor: ParcelFileDescriptor? = null,
+    ) {
+        val socksPort = freePairFor(preferredPort)
+        if (!XrayController.start(ported(configJson, socksPort))) {
+            VpnManager.onError(coreStartError()); stopEverything(); return
+        }
+        onXrayStarted()
+        VpnManager.setActiveKind(kind)
+        advance(VpnNotifications.Stage.Engine)
+        startPerAppFront(socksPort, settings, descriptor)
+    }
+
+    /**
+     * Sing-box TUN front for per-app lanes: default -> [defaultPort]
+     * (main Xray inbound, or engine-front inbound dialing the main
+     * engine), assigned packages -> their lane inbounds on that same
+     * Xray config. [descriptor] is the TUN established in
+     * startTunnel for engine mains; null lets sing-box establish it
+     * (plain Xray main). Fail-closed: a front failure stops
+     * everything, never falls back to hev/main-only routing.
+     */
+    private fun startPerAppFront(
+        defaultPort: Int,
+        settings: AppSettings,
+        descriptor: ParcelFileDescriptor?,
+    ) {
+        val engine = SingBoxEngine(
+            service = this, session = remark, settings = settings,
+            onLog = { LogBus.append(it) },
+            onStopped = { reason -> onTunnelFailed(reason) },
+            providedTun = descriptor,
+        )
+        singBox = engine; singBoxLastUp = 0L; singBoxLastDown = 0L
+        // localAuth was begun in startTunnel before this front (and
+        // the lane inbounds it dials) were built; present it on every
+        // front SOCKS outbound, default and lanes alike.
+        val frontJson = dev.cluvex.zedsecure.domain.config.DomainKillSwitch.mergeIntoSingBox(
+            dev.cluvex.zedsecure.domain.config.PerAppFront.build(
+                perAppLanes, defaultPort, ipv6 = settings.enableIpv6, auth = localAuth,
+            ),
+            killSwitchLists(settings),
+        )
+        LogBus.append(
+            "I/PerApp: front up mainKind=$kind default=$defaultPort lanes=" +
+                perAppLanes.joinToString {
+                    it.profileId + "@" + it.xrayPort + "=" + it.packages.joinToString(",")
+                },
+        )
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                engine.start(frontJson)
+            } catch (e: Exception) {
+                Log.e(TAG, "per-app front failed", e)
+                VpnManager.onError(engineFailed(R.string.per_app_front_failed, e.message))
+                stopEverything(); return@launch
+            }
+            VpnManager.activeSocksPort = defaultPort
+            advance(VpnNotifications.Stage.Tunnel)
+            finishConnected()
+        }
+    }
+
+    private fun ported(json: String, port: Int): String {
+        val moved = XrayJsonBuilder.withLocalPorts(json, LocalPorts.XRAY_SOCKS, port)
+        return localAuth?.let { dev.cluvex.zedsecure.domain.config.LocalProxyAuth.secureXray(moved, it, port) } ?: moved
+    }
+
+    private fun freePairFor(preferred: Int): Int {
+        val deadline = System.currentTimeMillis() + PORT_WAIT_MS
+        while (true) {
+            if (LocalPortPicker.isFree(preferred) && LocalPortPicker.isFree(preferred + 1)) return preferred
+            if (System.currentTimeMillis() >= deadline) break
+            Thread.sleep(PORT_RETRY_MS)
+        }
+        return LocalPortPicker.pickPair(preferred + 2).also {
+            LogBus.append("W/Engine port $preferred is taken by another app; using $it")
+        }
+    }
+
+    private fun onXrayStarted() {
+        autoSelectSession = AutoSelect.activate()
+        if (!autoSelectSession) return
+        LogBus.append("I/Auto-select: started over ${AutoSelect.session.value?.memberProfiles?.size ?: 0} servers")
+        watchNetworkChanges()
+    }
+
+    private fun pollAutoSelect() {
+        val events = AutoSelect.poll()
+        val session = AutoSelect.session.value ?: return
+        val container = (application as dev.cluvex.zedsecure.ZedSecureApp).container
+        val selectedId = session.selectedProfileId ?: return
+        container.configRepository.rememberAutoSelectPick(session.profileId, selectedId)
+        val picked = container.configRepository.profile(selectedId) ?: return
+        val label = getString(R.string.auto_notif_remark, picked.name)
+        if (label != remark || picked.engineLabel != engineName) {
+            remark = label
+            engineName = picked.engineLabel
+            VpnManager.onConnected(remark)
+        }
+        events.forEach { e ->
+            val from = session.memberProfiles[e.from]?.let { container.configRepository.profile(it)?.name } ?: e.from
+            val to = session.memberProfiles[e.to]?.let { container.configRepository.profile(it)?.name } ?: e.to
+            LogBus.append("I/Auto-select: ${e.reason} $from -> $to")
+        }
+    }
+
+    private fun watchNetworkChanges() {
+        if (networkWatch != null) return
+        val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+            private var current: android.net.Network? = null
+            private var pending: Job? = null
+
+            override fun onAvailable(network: android.net.Network) {
+                val previous = current
+                current = network
+
+                if (previous == null || previous == network) return
+                pending?.cancel()
+
+                pending = scope.launch {
+                    delay(NETWORK_SETTLE_MS)
+                    LogBus.append("I/Auto-select: network changed, re-measuring every server")
+                    AutoSelect.networkChanged()
+                }
+            }
+        }
+        UnderlyingNetwork.watch(this, callback)
+            .onSuccess { networkWatch = callback }
+            .onFailure { Log.w(TAG, "network watch unavailable", it) }
+    }
+
+    private fun stopAutoSelectSession() {
+        networkWatch?.let { UnderlyingNetwork.unwatch(this, it) }
+        networkWatch = null
+        if (autoSelectSession) AutoSelect.end()
+        autoSelectSession = false
+    }
+
+    private fun aetherSettingsOf(configJson: String): dev.cluvex.zedsecure.domain.config.AetherProfile? = runCatching {
+        kotlinx.serialization.json.Json.decodeFromString(dev.cluvex.zedsecure.domain.config.AetherProfile.serializer(), configJson)
+    }.getOrNull()
+
+
+    /** Psiphon first, then Aether handshake through it (handshake_via=DE). */
+    private fun startPsiphonHandshake(
+        settings: dev.cluvex.zedsecure.domain.config.AetherProfile,
+        onReady: (Int) -> Unit,
+    ) {
+        val dataDir = java.io.File(filesDir, "psiphon").apply { mkdirs() }
+        val socks = java.util.concurrent.atomic.AtomicInteger(LocalPorts.PSIPHON_SOCKS)
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        val config = dev.cluvex.zedsecure.domain.config.PsiphonConfigBuilder.build(
+            profile = settings.handshakePsiphonProfile(),
+            dataDirPath = dataDir.absolutePath,
+            socksPort = LocalPortPicker.pick(LocalPorts.PSIPHON_SOCKS),
+            httpPort = LocalPortPicker.pick(LocalPorts.PSIPHON_HTTP),
+        )
+        val c = PsiphonController(
+            service = this,
+            configJson = config,
+            onSocksPort = { port -> socks.set(port) },
+            onEstablished = { if (done.compareAndSet(false, true)) onReady(socks.get()) },
+            onStopped = { if (done.compareAndSet(false, true)) onReady(-1) },
+        )
+        outerPsiphon = c
+        if (!c.start()) { if (done.compareAndSet(false, true)) onReady(-1) }
+    }
+
+    private fun startAether(configJson: String, descriptor: ParcelFileDescriptor?, tunMtu: Int) {
+        val settings = aetherSettingsOf(configJson)
+        if (settings == null) {
+            VpnManager.onError(getString(R.string.config_invalid)); stopEverything(); return
+        }
+        val controller = AetherController(this)
+        aether = controller
+        val enginePort = LocalPortPicker.pick(LocalPorts.AETHER)
+        val port = freePairFor(localProxyPort)
+        val egress = XrayJsonBuilder.aetherEgress(
+            LocalPortPicker.pick(LocalPorts.AETHER_EGRESS, setOf(enginePort, port, port + 1)),
+            settings,
+        )
+        val front = runCatching {
+            StartPlanner(this).engineFront(
+                enginePort, udp = true, egress = egress, lanes = perAppLanes,
+            )
+        }
+            .onFailure { Log.e(TAG, "the routing front could not be built", it) }
+            .getOrNull()
+        if (front == null || !FrontCore.start(this, ported(front, port))) {
+            VpnManager.onError(coreStartError(FrontCore.lastError))
+            stopEverything(); return
+        }
+        val launchAether: (String?) -> Unit = { handshakeVia ->
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val arguments = dev.cluvex.zedsecure.domain.config.AetherCommand.build(
+                settings, enginePort, controller.configPath, upstream = egress.upstream,
+                handshakeVia = handshakeVia,
+            )
+            if (!controller.start(arguments) || !controller.awaitReady(enginePort, settings.readyBudgetMs)) {
+                if (aether !== controller) return@launch
+                VpnManager.onError(controller.failureMessage())
+                stopEverything(); return@launch
+            }
+            if (aether !== controller) return@launch
+            if (perAppLanes.isNotEmpty()) {
+                if (descriptor == null) {
+                    VpnManager.onError(getString(R.string.per_app_front_failed))
+                    stopEverything(); return@launch
+                }
+                advance(VpnNotifications.Stage.Engine)
+                startPerAppFront(
+                    port,
+                    SettingsRepository(this@ZedVpnService).settings.value,
+                    descriptor,
+                )
+                return@launch
+            }
+            if (descriptor != null) {
+                if (!bridge(descriptor, port, tunMtu, pipeline = true)) return@launch
+            } else {
+                advance(VpnNotifications.Stage.Engine)
+            }
+            VpnManager.activeSocksPort = port
+            finishConnected()
+        }
+        }
+        if (settings.usesHandshakeVia) {
+            startPsiphonHandshake(settings) { psiphonPort ->
+                if (psiphonPort <= 0) {
+                    VpnManager.onError(getString(R.string.crosschain_outer_failed)); stopEverything()
+                } else launchAether("socks5://127.0.0.1:$psiphonPort")
+            }
+        } else launchAether(null)
+    }
+
+    private fun startAetherEngine(
+        configJson: String,
+        upstreamPort: Int?,
+        tcpOnlyUpstream: Boolean,
+        outer: Boolean,
+        preferredPort: Int = 0,
+        instanceTag: String = "",
+        onReady: (Int) -> Unit,
+    ) {
+        val settings = aetherSettingsOf(configJson) ?: return onReady(-1)
+        if (tcpOnlyUpstream && !settings.overMasque) {
+            VpnManager.onError(getString(R.string.crosschain_udp_unsupported, "WireGuard", engineLabel(crossOuterKind)))
+            stopEverything(); return
+        }
+        val controller = AetherController(this, instanceTag)
+        if (outer) outerAether = controller else aether = controller
+        val enginePort = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.AETHER, setOfNotNull(upstreamPort))
+        val carrier = upstreamPort?.let { "socks5://127.0.0.1:$it" }
+        val handshake = carrier != null && settings.carrierIsHandshake
+        if (carrier == null && settings.usesHandshakeVia) {
+            startPsiphonHandshake(settings) { psiphonPort ->
+                if (psiphonPort <= 0) onReady(-1) else {
+                    val args = dev.cluvex.zedsecure.domain.config.AetherCommand.build(
+                        settings, enginePort, controller.configPath,
+                        handshakeVia = "socks5://127.0.0.1:$psiphonPort",
+                        tcpOnlyUpstream = tcpOnlyUpstream,
+                    )
+                    scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        val ok = controller.start(args) && controller.awaitReady(enginePort, settings.readyBudgetMs)
+                        onReady(if (ok) enginePort else -1)
+                    }
+                }
+            }
+            return
+        }
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val arguments = dev.cluvex.zedsecure.domain.config.AetherCommand.build(
+                settings,
+                enginePort,
+                controller.configPath,
+                upstream = carrier.takeUnless { handshake },
+                handshakeVia = carrier.takeIf { handshake },
+                tcpOnlyUpstream = tcpOnlyUpstream && !handshake,
+            )
+            val ok = controller.start(arguments) && controller.awaitReady(enginePort, settings.readyBudgetMs)
+            if ((if (outer) outerAether else aether) !== controller) return@launch
+            if (ok) {
+                onReady(enginePort)
+            } else {
+                laneEngineStartFailed(
+                    outer, VpnManager.KIND_AETHER,
+                    controller.failureMessage(), onReady,
+                )
+            }
+        }
+    }
+
+    /** The pinned radiance server tag from the engine config; blank = auto-select. */
+    private fun lanternTagOf(configJson: String): String = runCatching {
+        kotlinx.serialization.json.Json.decodeFromString(
+            dev.cluvex.zedsecure.domain.config.ProfileSource.Lantern.serializer(), configJson,
+        ).serverTag
+    }.getOrDefault("")
+
+    private fun startLantern(descriptor: ParcelFileDescriptor?, tunMtu: Int, serverTag: String) {
+        val controller = LanternController(this)
+        lantern = controller
+        val port = LocalPortPicker.pick(LocalPorts.LANTERN)
+        val httpPort = LocalPortPicker.pick(LocalPorts.LANTERN_HTTP, setOf(port))
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            // Radiance fetches remote rule-sets (geoip-ir/geosite-ir) at
+            // start; a slow/blocked fetch must not kill the connect, so
+            // retry once with a fresh core — but ONLY on Timeout.
+            // Exited/Missing will fail identically on a second core and
+            // just burn another readiness budget before the real error
+            // surfaces.
+            var ready = controller.start(port, httpPort, serverTag) && controller.awaitReady()
+            if (!ready && lantern === controller &&
+                controller.failure == LanternController.Failure.Timeout
+            ) {
+                Log.i(TAG, "lantern timed out, retrying once")
+                controller.stop()
+                ready = controller.start(port, httpPort, serverTag) && controller.awaitReady()
+            }
+            if (!ready) {
+                if (lantern !== controller) return@launch
+                VpnManager.onError(controller.failureMessage())
+                stopEverything(); return@launch
+            }
+            if (lantern !== controller) return@launch
+            bridgeEngine(descriptor, port, tunMtu)
+        }
+    }
+
+    /** Lantern as a cross-chain carrier: ready means its SOCKS port carries traffic. */
+    private fun startLanternEngine(outer: Boolean, serverTag: String, preferredPort: Int = 0, instanceTag: String = "", onReady: (Int) -> Unit) {
+        val controller = LanternController(this, instanceTag)
+        if (outer) outerLantern = controller else lantern = controller
+        val port = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.LANTERN)
+        val httpPort = LocalPortPicker.pick(LocalPorts.LANTERN_HTTP, setOf(port))
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            // Same one-retry rule as startLantern: Timeout only.
+            var ok = controller.start(port, httpPort, serverTag) && controller.awaitReady()
+            if (!ok && (if (outer) outerLantern else lantern) === controller &&
+                controller.failure == LanternController.Failure.Timeout
+            ) {
+                Log.i(TAG, "lantern carrier timed out, retrying once")
+                controller.stop()
+                ok = controller.start(port, httpPort, serverTag) && controller.awaitReady()
+            }
+            if ((if (outer) outerLantern else lantern) !== controller) return@launch
+            if (ok) {
+                onReady(port)
+            } else {
+                laneEngineStartFailed(
+                    outer, VpnManager.KIND_LANTERN,
+                    controller.failureMessage(), onReady,
+                )
+            }
+        }
+    }
+
+    /** The Geph profile (with its unsealed secret) from the engine config. */
+    private fun gephProfileOf(configJson: String): dev.cluvex.zedsecure.domain.config.GephProfile? =
+        runCatching {
+            kotlinx.serialization.json.Json.decodeFromString(
+                dev.cluvex.zedsecure.domain.config.GephProfile.serializer(), configJson,
+            )
+        }.getOrNull()?.takeIf { it.isValid }
+
+    private fun startGeph(descriptor: ParcelFileDescriptor?, tunMtu: Int, configJson: String) {
+        val profile = gephProfileOf(configJson)
+        if (profile == null) {
+            VpnManager.onError(getString(R.string.config_invalid)); stopEverything(); return
+        }
+        if (!GephController.isSupported(this)) {
+            VpnManager.onError(getString(R.string.geph_missing)); stopEverything(); return
+        }
+        val controller = GephController(this)
+        geph = controller
+        val port = LocalPortPicker.pick(LocalPorts.GEPH)
+        val httpPort = LocalPortPicker.pick(LocalPorts.GEPH_HTTP, setOf(port))
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            if (!controller.start(profile, port, httpPort) || !controller.awaitReady()) {
+                if (geph !== controller) return@launch
+                VpnManager.onError(controller.failureMessage())
+                stopEverything(); return@launch
+            }
+            if (geph !== controller) return@launch
+            bridgeEngine(descriptor, port, tunMtu)
+        }
+    }
+
+    /** Geph as a cross-chain carrier: ready means its SOCKS port carries traffic. */
+    private fun startGephEngine(outer: Boolean, configJson: String, preferredPort: Int = 0, instanceTag: String = "", onReady: (Int) -> Unit) {
+        val profile = gephProfileOf(configJson)
+        if (profile == null || !GephController.isSupported(this)) {
+            VpnManager.onError(
+                getString(if (profile == null) R.string.config_invalid else R.string.geph_missing),
+            )
+            stopEverything(); return
+        }
+        val controller = GephController(this, instanceTag)
+        if (outer) outerGeph = controller else geph = controller
+        val port = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.GEPH)
+        val httpPort = LocalPortPicker.pick(LocalPorts.GEPH_HTTP, setOf(port))
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val ok = controller.start(profile, port, httpPort) && controller.awaitReady()
+            if ((if (outer) outerGeph else geph) !== controller) return@launch
+            if (ok) {
+                onReady(port)
+            } else {
+                laneEngineStartFailed(
+                    outer, VpnManager.KIND_GEPH,
+                    controller.failureMessage(), onReady,
+                )
+            }
+        }
+    }
+
+    private class FirefoxEngineConfig(
+        val subId: String,
+        val settings: dev.cluvex.zedsecure.domain.config.FirefoxProfileSettings,
+        val auth: dev.cluvex.zedsecure.domain.config.FirefoxStoredAuth,
+    )
+
+    private fun firefoxConfigOf(configJson: String): FirefoxEngineConfig? = runCatching {
+        val wrapper = JSONObject(configJson)
+        val settings = kotlinx.serialization.json.Json.decodeFromString(
+            dev.cluvex.zedsecure.domain.config.FirefoxProfileSettings.serializer(),
+            wrapper.getJSONObject("settings").toString(),
+        )
+        val auth = dev.cluvex.zedsecure.domain.config.FirefoxStoredAuth
+            .fromStoredJson(wrapper.getJSONObject("auth").toString())
+            ?: return@runCatching null
+        FirefoxEngineConfig(wrapper.optString("subId"), settings, auth)
+    }.getOrNull()
+
+    private fun startFirefox(descriptor: ParcelFileDescriptor?, tunMtu: Int, configJson: String) {
+        startFirefoxEngine(outer = false, configJson = configJson, upstreamPort = null) { port ->
+            // TCP only: the routing front blocks UDP (udp = false)
+            // instead of letting it leak around the CONNECT edge.
+            LogBus.append("I/Firefox: TCP only, UDP is blocked by the routing front")
+            bridgeEngine(descriptor, port, tunMtu, udp = false)
+        }
+    }
+
+    /**
+     * Firefox engine: local SOCKS -> TLS CONNECT edge. Alone it
+     * dials the edge direct (protected socket); as a chain inner
+     * ([upstreamPort] set, the Over-Aether path) both the control
+     * plane and the edge ride the carrier SOCKS. As a carrier
+     * ([outer]) it is the same engine handing its SOCKS port on.
+     */
+    private fun startFirefoxEngine(
+        outer: Boolean,
+        configJson: String,
+        upstreamPort: Int?,
+        preferredPort: Int = 0,
+        onReady: (Int) -> Unit,
+    ) {
+        val config = firefoxConfigOf(configJson)
+        if (config == null) {
+            laneEngineStartFailed(
+                outer, VpnManager.KIND_FIREFOX,
+                getString(R.string.firefox_no_session), onReady,
+            )
+            return
+        }
+        val controller = FirefoxController(
+            protectSocket = { socket -> runCatching { protect(socket) }.getOrDefault(false) },
+            onAuthUpdated = { auth ->
+                runCatching {
+                    (application as dev.cluvex.zedsecure.ZedSecureApp).container
+                        .configRepository.updateFirefoxAuth(config.subId, auth)
+                }
+            },
+            onStopped = { reason ->
+                if (reason != null) LogBus.append("W/Firefox: $reason")
+            },
+        )
+        if (outer) outerFirefox = controller else firefox = controller
+        val port = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.FIREFOX)
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val server = firefoxServerFor(config, upstreamPort)
+            if (server == null) {
+                if ((if (outer) outerFirefox else firefox) !== controller) return@launch
+                laneEngineStartFailed(
+                    outer, VpnManager.KIND_FIREFOX,
+                    getString(R.string.firefox_no_servers), onReady,
+                )
+                return@launch
+            }
+            val ok = controller.start(
+                socksPort = port,
+                server = server,
+                auth = config.auth,
+                apiSocksPort = upstreamPort,
+                upstreamSocksPort = upstreamPort,
+            ) && controller.awaitReady()
+            if ((if (outer) outerFirefox else firefox) !== controller) return@launch
+            if (ok) {
+                onReady(port)
+            } else {
+                laneEngineStartFailed(
+                    outer, VpnManager.KIND_FIREFOX,
+                    getString(R.string.firefox_failed), onReady,
+                )
+            }
+        }
+    }
+
+    /**
+     * The pinned edge from the profile, or (Auto / country pick) the
+     * first usable exit from the fetched list matching the choice.
+     * The list fetch rides [upstreamPort] when chained, so a region
+     * block on Guardian is avoided exactly like the data plane.
+     */
+    private suspend fun firefoxServerFor(
+        config: FirefoxEngineConfig,
+        upstreamPort: Int?,
+    ): dev.cluvex.zedsecure.domain.config.FirefoxServer? {
+        val settings = config.settings
+        if (settings.hostname.isNotBlank()) {
+            return dev.cluvex.zedsecure.domain.config.FirefoxServer(
+                countryCode = settings.countryCode,
+                countryName = settings.countryCode,
+                city = settings.city,
+                hostname = settings.hostname,
+                port = settings.port,
+            )
+        }
+        val servers = runCatching {
+            dev.cluvex.zedsecure.domain.config.FirefoxApi(upstreamPort).fetchServers()
+        }.getOrElse {
+            Log.e(TAG, "firefox server list fetch failed", it)
+            return null
+        }
+        val usable = servers.filter { !it.quarantined && !it.locked }
+        return usable.firstOrNull {
+            (settings.countryCode.isBlank() ||
+                it.countryCode.equals(settings.countryCode, ignoreCase = true)) &&
+                (settings.city.isBlank() || it.city.equals(settings.city, ignoreCase = true))
+        } ?: usable.firstOrNull()
+    }
+
+    private fun appsScriptProfileOf(configJson: String): dev.cluvex.zedsecure.domain.config.AppsScriptProfile? =
+        runCatching {
+            kotlinx.serialization.json.Json.decodeFromString(
+                dev.cluvex.zedsecure.domain.config.AppsScriptProfile.serializer(), configJson,
+            )
+        }.getOrNull()?.normalized()?.takeIf { it.isValid }
+
+    private fun startAppsScript(descriptor: ParcelFileDescriptor?, tunMtu: Int, configJson: String) {
+        startAppsScriptEngine(outer = false, configJson = configJson) { port ->
+            // TCP only (tunnel ops / HTTP fetch): the routing front
+            // blocks UDP instead of leaking it around Google.
+            LogBus.append("I/AppsScript: TCP only, UDP is blocked by the routing front")
+            bridgeEngine(descriptor, port, tunMtu, udp = false)
+        }
+    }
+
+    /**
+     * Apps Script relay engine (Zyrln/MasterHttpRelay): local SOCKS5
+     * + HTTP proxy fronting the domain-fronted script. Alone it
+     * bridges the TUN through the routing front; as a carrier
+     * ([outer]) it hands its SOCKS port to the chain inner. It never
+     * dials through an upstream proxy (StartPlanner refuses it as a
+     * chain inner).
+     */
+    private fun startAppsScriptEngine(
+        outer: Boolean,
+        configJson: String,
+        preferredPort: Int = 0,
+        onReady: (Int) -> Unit,
+    ) {
+        val profile = appsScriptProfileOf(configJson)
+        if (profile == null) {
+            laneEngineStartFailed(
+                outer, VpnManager.KIND_APPS_SCRIPT,
+                getString(R.string.apps_script_invalid), onReady,
+            )
+            return
+        }
+        val controller = AppsScriptController(
+            context = this,
+            protectSocket = { socket -> runCatching { protect(socket) }.getOrDefault(false) },
+            onStopped = { reason ->
+                if (reason != null) LogBus.append("W/AppsScript: $reason")
+            },
+        )
+        if (outer) outerAppsScript = controller else appsScript = controller
+        val port = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.APPS_SCRIPT)
+        val httpPort = LocalPortPicker.pick(LocalPorts.APPS_SCRIPT_HTTP, setOf(port))
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val ok = controller.start(profile, port, httpPort) && controller.awaitReady()
+            if ((if (outer) outerAppsScript else appsScript) !== controller) return@launch
+            if (ok) {
+                onReady(port)
+            } else {
+                laneEngineStartFailed(
+                    outer, VpnManager.KIND_APPS_SCRIPT,
+                    getString(R.string.apps_script_failed), onReady,
+                )
+            }
+        }
+    }
+
+    /**
+     * Rakhsh (mosi VPN) on its embedded JNI core (librakhsh_jni.so,
+     * native/rakhsh-jni): the profile's entry TOML is written to a
+     * private runtime file with its route promoted to primary (the
+     * other routes stay as failover links) and the loopback mixed
+     * inbound moved to this run's SOCKS port, then the core is started
+     * on that file and the TUN bridged onto its SOCKS port through the
+     * usual routing front once traffic provably flows. A missing core
+     * is an explicit error, never a fake connection.
+     */
+    private fun startRakhsh(configJson: String, descriptor: ParcelFileDescriptor?, tunMtu: Int) {
+        val wrapper = runCatching { JSONObject(configJson) }.getOrNull()
+        val toml = wrapper?.optString("toml").orEmpty()
+        val carrier = wrapper?.optString("carrier").orEmpty()
+        val address = wrapper?.optString("address").orEmpty()
+        if (toml.isBlank() || carrier.isBlank() || address.isBlank()) {
+            VpnManager.onError(getString(R.string.config_invalid)); stopEverything(); return
+        }
+        if (!RakhshNativeBridge.isSupported(this)) {
+            VpnManager.onError(getString(R.string.rakhsh_missing)); stopEverything(); return
+        }
+        advance(VpnNotifications.Stage.Engine)
+        val mark = startMark
+        scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            // LocalPorts has no Rakhsh slot yet; 10930 sits clear of
+            // Lantern's 10920/10921 and the picker walks up if taken.
+            val port = LocalPortPicker.pick(10930)
+            val runtime = try {
+                val dir = java.io.File(filesDir, "rakhsh").apply { mkdirs() }
+                val file = java.io.File(dir, "entry.runtime.toml")
+                val effective = dev.cluvex.zedsecure.data.config.RakhshToml.rewriteListenPort(
+                    dev.cluvex.zedsecure.data.config.RakhshToml.promote(
+                        toml,
+                        dev.cluvex.zedsecure.data.config.RakhshToml.Route(carrier, address),
+                    ),
+                    port,
+                )
+                file.writeText(effective, Charsets.UTF_8)
+                // Owner-only: the runtime copy holds the tunnel secrets.
+                file.setReadable(false, false); file.setReadable(true, true)
+                file.setWritable(false, false); file.setWritable(true, true)
+                file
+            } catch (e: Exception) {
+                Log.e(TAG, "rakhsh runtime config could not be written", e)
+                null
+            }
+            if (runtime == null) {
+                VpnManager.onError(getString(R.string.rakhsh_invalid, "runtime config"))
+                stopEverything(); return@launch
+            }
+            rakhshConfigFile = runtime
+            if (stopRequests.get() != mark) {
+                runCatching { runtime.delete() }
+                return@launch
+            }
+            val rc = RakhshNativeBridge.start(runtime.absolutePath)
+            if (rc != 0) {
+                Log.e(TAG, "rakhsh core refused to start (code $rc)")
+                VpnManager.onError(
+                    if (rc == RakhshNativeBridge.LOAD_FAILED) {
+                        getString(R.string.rakhsh_missing)
+                    } else {
+                        getString(R.string.rakhsh_start_failed, rc)
+                    },
+                )
+                stopEverything(); return@launch
+            }
+            rakhshStarted = true
+            if (!awaitRakhshReady(port, mark)) {
+                if (stopRequests.get() != mark) return@launch
+                VpnManager.onError(getString(R.string.rakhsh_timeout))
+                stopEverything(); return@launch
+            }
+            if (stopRequests.get() != mark || !rakhshStarted) return@launch
+            bridgeEngine(descriptor, port, tunMtu, udp = true)
+        }
+    }
+
+    /**
+     * Waits until the core's SOCKS port provably carries traffic (the
+     * inbound can open before a lane is up), like Lantern's readiness
+     * proof. False on timeout or when this session was superseded.
+     */
+    private fun awaitRakhshReady(port: Int, mark: Int): Boolean {
+        val end = System.currentTimeMillis() + RAKHSH_READY_BUDGET_MS
+        while (System.currentTimeMillis() < end) {
+            if (stopRequests.get() != mark) return false
+            val accepting = runCatching {
+                java.net.Socket().use {
+                    it.connect(java.net.InetSocketAddress("127.0.0.1", port), 300)
+                }
+            }.isSuccess
+            if (accepting && TunnelReadiness.verify(port, timeoutMs = 6_000)) return true
+            runCatching { Thread.sleep(1_000) }
+        }
+        return false
+    }
+
+    private fun stopRakhsh() {
+        if (rakhshStarted) {
+            rakhshStarted = false
+            RakhshNativeBridge.stop()
+        }
+        rakhshConfigFile?.let { runCatching { it.delete() } }
+        rakhshConfigFile = null
+    }
+
+    private fun startPsiphon(configJson: String, descriptor: ParcelFileDescriptor?, tunMtu: Int) {
+        val socksPort = java.util.concurrent.atomic.AtomicInteger(0)
+        val bridged = java.util.concurrent.atomic.AtomicBoolean(false)
+        val controller = PsiphonController(
+            service = this,
+            configJson = configJson,
+            onSocksPort = { port -> socksPort.set(port) },
+            onEstablished = {
+                if (bridged.compareAndSet(false, true)) bridgeEngine(descriptor, socksPort.get(), tunMtu)
+            },
+            onStopped = { reason ->
+                onTunnelFailed(reason)
+            },
+        )
+        psiphon = controller
+        if (!controller.start()) stopEverything()
+    }
+
+    private fun bridgeEngine(
+        descriptor: ParcelFileDescriptor?,
+        enginePort: Int,
+        tunMtu: Int,
+        onion: Boolean = false,
+        unreachable: Int? = null,
+        udp: Boolean = false,
+    ) {
+        if (enginePort <= 0) {
+            VpnManager.onError(getString(R.string.crosschain_inner_failed))
+            stopEverything(); return
+        }
+        // Firefox data plane (main, chain inner, or carrier): DoT
+        // (853) and FCM (5228-5230) can never succeed over its TCP
+        // CONNECT edge — reject fast in the front instead of letting
+        // apps hang on a doomed dial or fall back direct.
+        val blockedPorts = if (kind == VpnManager.KIND_FIREFOX ||
+            crossInnerKind == VpnManager.KIND_FIREFOX ||
+            crossOuterKind == VpnManager.KIND_FIREFOX
+        ) {
+            FIREFOX_BLOCKED_PORTS
+        } else {
+            ""
+        }
+        val front = runCatching {
+            StartPlanner(this).engineFront(
+                enginePort, onion, udp, blockedPorts = blockedPorts,
+                lanes = perAppLanes,
+            )
+        }
+            .onFailure { Log.e(TAG, "the routing front could not be built", it) }
+            .getOrNull()
+        val port = freePairFor(localProxyPort)
+        if (front == null || !FrontCore.start(this, ported(front, port))) {
+            VpnManager.onError(coreStartError(FrontCore.lastError))
+            stopEverything(); return
+        }
+        if (perAppLanes.isNotEmpty()) {
+            // Engine main + lanes: sing-box front owns the TUN
+            // (adopting the descriptor established in startTunnel),
+            // default -> this engine front, lanes -> lane inbounds
+            // baked into it. No descriptor = no TUN to route by
+            // package: fail closed instead of leaking to main.
+            if (descriptor == null) {
+                LogBus.append("E/PerApp: engine main with lanes but no TUN descriptor; refusing")
+                VpnManager.onError(getString(R.string.per_app_front_failed))
+                stopEverything(); return
+            }
+            if (unreachable != null && !TunnelReadiness.verify(port)) {
+                VpnManager.onError(getString(unreachable))
+                stopEverything(); return
+            }
+            advance(VpnNotifications.Stage.Engine)
+            startPerAppFront(
+                port,
+                SettingsRepository(this).settings.value,
+                descriptor,
+            )
+            return
+        }
+        if (descriptor != null) {
+            if (!bridge(descriptor, port, tunMtu, pipeline = true)) return
+        } else {
+            advance(VpnNotifications.Stage.Engine)
+        }
+        if (unreachable != null && !TunnelReadiness.verify(port)) {
+            VpnManager.onError(getString(unreachable))
+            stopEverything(); return
+        }
+        VpnManager.activeSocksPort = port
+        finishConnected()
+    }
+
+    private fun bridge(
+        descriptor: ParcelFileDescriptor,
+        socksPort: Int,
+        tunMtu: Int,
+        pipeline: Boolean = false,
+    ): Boolean {
+        advance(VpnNotifications.Stage.Engine)
+
+        val startHev = {
+            HevTunCore.start(
+                context = this,
+                tun = descriptor,
+                socksPort = socksPort,
+                mtu = tunMtu,
+                ipv4 = hevIpv4,
+                ipv6 = hevIpv6,
+                preferIpv6 = hevIpv6 != null,
+                socksUser = localAuth?.user,
+                socksPass = localAuth?.pass,
+                pipeline = pipeline,
+                logLevel = hevLogLevel,
+                rwTimeout = hevRwTimeout,
+                flowCheck = appGuard,
+            )
+        }
+        var onZepTun = false
+        val ok = if (useZepTun) {
+            onZepTun = ZepTunCore.start(
+                service = this,
+                tun = descriptor,
+                socksPort = socksPort,
+                mtu = tunMtu,
+                ipv4 = hevIpv4,
+                ipv6 = hevIpv6,
+                socksUser = localAuth?.user,
+                socksPass = localAuth?.pass,
+                pipeline = pipeline,
+                logLevel = hevLogLevel,
+                rwTimeout = hevRwTimeout,
+            )
+            if (onZepTun) {
+                LogBus.append("I/tun zeptun ${ZepTunCore.version} carrying the tunnel")
+                true
+            } else {
+                Log.w(TAG, "zeptun did not start; falling back to hev")
+                LogBus.append("W/tun zeptun did not start, falling back to hev")
+                startHev()
+            }
+        } else {
+            startHev()
+        }
+
+        if (ok && onZepTun) {
+            scope.launch {
+                kotlinx.coroutines.delay(ZEPTUN_PROOF_MS)
+                if (tun !== descriptor) return@launch
+                if (!ZepTunCore.carryingTraffic()) {
+                    LogBus.append("W/tun zeptun carried nothing (${ZepTunCore.stats()}), switching to hev")
+                    Log.w(TAG, "zeptun carried nothing (${ZepTunCore.stats()}); switching to hev")
+                    ZepTunCore.stop()
+                    if (!startHev()) {
+                        VpnManager.onError(getString(R.string.engine_failed_tunnel))
+                        stopEverything()
+                    }
+                }
+            }
+        }
+
+        if (!ok) {
+            VpnManager.onError(getString(R.string.engine_failed_tunnel))
+            stopEverything()
+        } else {
+            advance(VpnNotifications.Stage.Tunnel)
+        }
+        return ok
+    }
+
+    private fun advance(next: VpnNotifications.Stage) {
+        if (connected) return
+        stage = next
+        runCatching { notify(connectingNotification()) }
+        ZedWidgetProvider.refresh(this, force = true)
+    }
+
+    private fun connectingNotification(): android.app.Notification =
+        notifications.build(
+            server = remark,
+            phase = VpnNotifications.Phase.Connecting(stage),
+            protocolLabel = protocolLabel(),
+            livePromotion = livePromotion,
+        )
+
+    private fun protocolLabel(): String {
+        val label = when (kind) {
+            VpnManager.KIND_PSIPHON -> "Psiphon"
+            VpnManager.KIND_DNS_TUNNEL -> "DNS"
+            VpnManager.KIND_MASTERDNS -> "MasterDNS"
+            VpnManager.KIND_TOR -> "Tor"
+            VpnManager.KIND_SSH -> "SSH"
+            VpnManager.KIND_OPENCONNECT -> "OpenConnect"
+            VpnManager.KIND_SINGBOX -> "sing-box"
+            VpnManager.KIND_IKEV2 -> "IKEv2"
+            VpnManager.KIND_SNISPOOF -> "Xray · SNI"
+            VpnManager.KIND_AETHER -> "Aether"
+            VpnManager.KIND_LANTERN -> "Lantern"
+            VpnManager.KIND_GEPH -> "Geph"
+            VpnManager.KIND_FIREFOX -> "Firefox"
+            VpnManager.KIND_APPS_SCRIPT -> "Apps Script"
+            VpnManager.KIND_WSTUNNEL -> "WStunnel"
+            StartPlanner.KIND_RAKHSH -> "Rakhsh"
+
+            VpnManager.KIND_CROSS_CHAIN ->
+                "${engineLabel(crossInnerKind)} → ${engineLabel(crossOuterKind)}"
+            else -> engineName
+        }
+        return if (proxyOnly) "$label · Proxy" else label
+    }
+
+    private fun engineLabel(k: String?): String = when (k) {
+        VpnManager.KIND_PSIPHON -> "Psiphon"
+        VpnManager.KIND_DNS_TUNNEL -> "DNS"
+        VpnManager.KIND_MASTERDNS -> "MasterDNS"
+        VpnManager.KIND_TOR -> "Tor"
+        VpnManager.KIND_SSH -> "SSH"
+        VpnManager.KIND_AETHER -> "Aether"
+        VpnManager.KIND_LANTERN -> "Lantern"
+        VpnManager.KIND_GEPH -> "Geph"
+        VpnManager.KIND_FIREFOX -> "Firefox"
+        VpnManager.KIND_APPS_SCRIPT -> "Apps Script"
+        StartPlanner.KIND_RAKHSH -> "Rakhsh"
+        else -> "Xray"
+    }
+
+    private fun finishConnected() {
+        if (sealed || stopRequests.get() != startMark) {
+            dropLateStart()
+            return
+        }
+        connected = true
+        if (reconnecting) LogBus.append("I/Kill switch: reconnected; traffic flows through the VPN again")
+        reconnecting = false
+        stopHoldWatch()
+        retryDelayMs = RETRY_FIRST_MS
+        geoReloadJob?.cancel()
+        geoReloadJob = scope.launch {
+            dev.cluvex.zedsecure.data.assets.GeoAutoFetch.ready.collect { reloadForGeoFiles() }
+        }
+        stage = VpnNotifications.Stage.Connected
+        connectWhen = System.currentTimeMillis()
+        watchNotificationSettings()
+        VpnManager.onConnected(remark)
+        notify(connectedNotification(0, 0, 0, 0))
+        ZedWidgetProvider.refresh(this, force = true)
+        startStatsLoop()
+        watchNetworkType()
+        watchUnderlyingNetwork()
+    }
+
+    private fun watchUnderlyingNetwork() {
+        if (underlyingWatch != null || (kind != VpnManager.KIND_XRAY && kind != VpnManager.KIND_CROSS_CHAIN)) return
+        val rebuilds = kind == VpnManager.KIND_XRAY && SettingsRepository(this).settings.value.reconnectOnNetworkChange
+        underlyingNetwork = null
+        val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                val previous = underlyingNetwork
+                underlyingNetwork = network
+                if (previous == null || previous == network) return
+                underlyingJob?.cancel()
+                underlyingJob = scope.launch {
+                    delay(NETWORK_SETTLE_MS)
+                    while (swappingCore) delay(SWAP_POLL_MS)
+                    if (rebuilds && !autoSelectSession) rebuildForNetworkChange() else moveSingBoxServers()
+                }
+            }
+        }
+        UnderlyingNetwork.watch(this, callback)
+            .onSuccess { underlyingWatch = callback }
+            .onFailure { Log.w(TAG, "network change watch unavailable", it) }
+    }
+
+    private fun stopUnderlyingWatch() {
+        underlyingJob?.cancel()
+        underlyingJob = null
+        underlyingWatch?.let { UnderlyingNetwork.unwatch(this, it) }
+        underlyingWatch = null
+        underlyingNetwork = null
+    }
+
+    private fun moveSingBoxServers() {
+        if (!connected) return
+        val moved = if (XrayController.coreSupported) runCatching { libv2ray.Libv2ray.networkChanged() }.getOrDefault(0L) else 0L
+        if (moved > 0) LogBus.append("I/Network: the network changed; moved $moved sing-box connections to the new one")
+    }
+
+    private fun rebuildForNetworkChange() {
+        if (!connected || kind != VpnManager.KIND_XRAY || swappingCore || killSwitchActive || reconnecting) return
+        networkTypeJob?.cancel()
+        val plan = StartPlanner(this).planActive(allowProxyOnly = proxyOnly)
+        // Lane ports are deterministic, so a swap keeps the front
+        // pointed at the right inbounds; but if assignments changed
+        // mid-session the front itself is stale — refuse the swap
+        // (reconnect applies the new lanes) instead of misrouting.
+        val sameSession = plan is StartPlanner.Plan.Start && plan.kind == VpnManager.KIND_XRAY &&
+            plan.proxyOnly == proxyOnly && plan.remark == remark &&
+            plan.perAppLanes == perAppLanes &&
+            plan.socksPort == (VpnManager.activeSocksPort ?: plan.socksPort)
+        if (!sameSession) {
+            LogBus.append("W/Network: the network changed; reconnect to move the tunnel onto it")
+            return
+        }
+        swappingCore = true
+        val started = try {
+            val config = (plan as StartPlanner.Plan.Start).let { ported(it.configJson, it.socksPort) }
+            XrayController.start(config) || run {
+                Thread.sleep(SWAP_RETRY_MS)
+                XrayController.start(config)
+            }
+        } finally {
+            swappingCore = false
+        }
+        if (started) {
+            builtNetworkType = NetworkKind.current(this)
+            LogBus.append("I/Network: the network changed; the tunnel was rebuilt on the new one")
+        } else {
+            VpnManager.onError(coreStartError())
+            stopEverything()
+        }
+    }
+
+    private fun watchNetworkType() {
+        if (networkTypeWatch != null || kind != VpnManager.KIND_XRAY || autoSelectSession) return
+        val settings = SettingsRepository(this).settings.value
+        val dependent = dev.cluvex.zedsecure.domain.config.RoutingMigration.effectiveRulesets(settings)
+            .any { it.enabled && it.networkType.isNotEmpty() }
+        if (!dependent) return
+        builtNetworkType = NetworkKind.current(this)
+        val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) {
+                val type = NetworkKind.of(caps) ?: return
+                if (type == builtNetworkType) return
+                networkTypeJob?.cancel()
+                networkTypeJob = scope.launch {
+                    delay(NETWORK_SETTLE_MS)
+                    rebuildForNetworkType(type)
+                }
+            }
+        }
+        UnderlyingNetwork.watch(this, callback)
+            .onSuccess { networkTypeWatch = callback }
+            .onFailure { Log.w(TAG, "network type watch unavailable", it) }
+    }
+
+    private fun stopNetworkTypeWatch() {
+        networkTypeJob?.cancel()
+        networkTypeJob = null
+        networkTypeWatch?.let { UnderlyingNetwork.unwatch(this, it) }
+        networkTypeWatch = null
+    }
+
+    private fun rebuildForNetworkType(type: String) {
+        if (!connected || kind != VpnManager.KIND_XRAY || autoSelectSession) return
+        underlyingJob?.cancel()
+        val plan = StartPlanner(this).planActive(allowProxyOnly = proxyOnly)
+        // Lane ports are deterministic, so a swap keeps the front
+        // pointed at the right inbounds; but if assignments changed
+        // mid-session the front itself is stale — refuse the swap
+        // (reconnect applies the new lanes) instead of misrouting.
+        val sameSession = plan is StartPlanner.Plan.Start && plan.kind == VpnManager.KIND_XRAY &&
+            plan.proxyOnly == proxyOnly && plan.remark == remark &&
+            plan.perAppLanes == perAppLanes &&
+            plan.socksPort == (VpnManager.activeSocksPort ?: plan.socksPort)
+        if (!sameSession) {
+            builtNetworkType = type
+            LogBus.append("W/Routing: the network is now $type; reconnect to use the rules for it")
+            return
+        }
+        swappingCore = true
+        val started = try {
+            (plan as StartPlanner.Plan.Start).let { XrayController.start(ported(it.configJson, it.socksPort)) }
+        } finally {
+            swappingCore = false
+        }
+        if (started) {
+            builtNetworkType = type
+            LogBus.append("I/Routing: the network is now $type; the rules for it are in use")
+        } else {
+            VpnManager.onError(coreStartError())
+            stopEverything()
+        }
+    }
+
+    private fun reloadForGeoFiles() {
+        if (!connected || kind != VpnManager.KIND_XRAY) return
+        if (autoSelectSession) {
+            LogBus.append("I/Routing: geo files arrived; reconnect to use the rules that need them")
+            return
+        }
+        val plan = StartPlanner(this).planActive(allowProxyOnly = proxyOnly)
+        // Lane ports are deterministic, so a swap keeps the front
+        // pointed at the right inbounds; but if assignments changed
+        // mid-session the front itself is stale — refuse the swap
+        // (reconnect applies the new lanes) instead of misrouting.
+        val sameSession = plan is StartPlanner.Plan.Start && plan.kind == VpnManager.KIND_XRAY &&
+            plan.proxyOnly == proxyOnly && plan.remark == remark &&
+            plan.perAppLanes == perAppLanes &&
+            plan.socksPort == (VpnManager.activeSocksPort ?: plan.socksPort)
+        if (!sameSession) {
+            LogBus.append("I/Routing: geo files arrived; reconnect to use the rules that need them")
+            return
+        }
+        swappingCore = true
+        val started = try {
+            (plan as StartPlanner.Plan.Start).let { XrayController.start(ported(it.configJson, it.socksPort)) }
+        } finally {
+            swappingCore = false
+        }
+        if (started) {
+            LogBus.append("I/Routing: geo files loaded; every routing rule is in use now")
+        } else {
+            VpnManager.onError(coreStartError())
+            stopEverything()
+        }
+    }
+
+    private fun connectedNotification(
+        downBps: Long,
+        upBps: Long,
+        totalDown: Long,
+        totalUp: Long,
+    ): android.app.Notification = notifications.build(
+        server = remark,
+        phase = VpnNotifications.Phase.Connected,
+        protocolLabel = protocolLabel(),
+        downBps = downBps,
+        upBps = upBps,
+        totalDown = totalDown,
+        totalUp = totalUp,
+        connectedAt = connectWhen,
+        showSpeed = showSpeed,
+        livePromotion = livePromotion,
+        chip = notifChip,
+        bentoCard = bentoCard,
+    )
+
+    private var lastUidRx = -1L
+    private var lastUidTx = -1L
+
+    private fun uidTrafficDelta(): Pair<Long, Long> {
+        val uid = android.os.Process.myUid()
+        val rx = android.net.TrafficStats.getUidRxBytes(uid)
+        val tx = android.net.TrafficStats.getUidTxBytes(uid)
+        val unsupported = android.net.TrafficStats.UNSUPPORTED.toLong()
+        if (rx == unsupported || tx == unsupported) return 0L to 0L
+        val delta = if (lastUidRx < 0) {
+            0L to 0L
+        } else {
+            (rx - lastUidRx).coerceAtLeast(0) to (tx - lastUidTx).coerceAtLeast(0)
+        }
+        lastUidRx = rx
+        lastUidTx = tx
+        return delta
+    }
+
+    private val powerManager by lazy { getSystemService(POWER_SERVICE) as android.os.PowerManager }
+
+    private fun startStatsLoop() {
+        statsJob?.cancel()
+        statsJob = scope.launch {
+            val startedAt = android.os.SystemClock.elapsedRealtime()
+            var lastTickAt = startedAt
+            var elapsed: Int
+            var totalDown = 0L
+            var totalUp = 0L
+
+            var waitMs = dev.cluvex.zedsecure.domain.power.PowerPolicy.cadence(screenOn = true).tickMs
+            var lastPollSec = 0
+            var lastNotifySec = 0
+            var wasAwake = true
+            var shownKey: String? = null
+            while (isActive) {
+                kotlinx.coroutines.withTimeoutOrNull(waitMs) { statsWake.receive() }
+                val running = when (kind) {
+                    VpnManager.KIND_PSIPHON -> psiphon?.isRunning == true
+                    VpnManager.KIND_DNS_TUNNEL -> dnsTunnel?.isRunning == true
+                    VpnManager.KIND_MASTERDNS -> masterDns?.isRunning == true
+                    VpnManager.KIND_TOR -> tor?.isRunning == true
+                    VpnManager.KIND_SSH -> ssh?.isRunning == true
+                    VpnManager.KIND_OPENCONNECT -> openConnect?.isRunning == true
+                    VpnManager.KIND_SINGBOX -> singBox?.isRunning == true
+                    VpnManager.KIND_AETHER -> aether?.isRunning == true
+                    VpnManager.KIND_LANTERN -> lantern?.isRunning == true
+                    VpnManager.KIND_GEPH -> geph?.isRunning == true
+                    VpnManager.KIND_FIREFOX -> firefox?.isRunning == true
+                    VpnManager.KIND_APPS_SCRIPT -> appsScript?.isRunning == true
+                    StartPlanner.KIND_RAKHSH -> rakhshStarted
+
+                    VpnManager.KIND_CROSS_CHAIN ->
+                        engineAlive(crossInnerKind, outer = false) && engineAlive(crossOuterKind, outer = true)
+                    else -> swappingCore || XrayController.isRunning
+                }
+                if (!running) { onTunnelFailed(null); break }
+                val now = android.os.SystemClock.elapsedRealtime()
+                val spanMs = (now - lastTickAt).coerceAtLeast(1L)
+                lastTickAt = now
+                elapsed = ((now - startedAt) / 1000).toInt()
+                val awake = runCatching { powerManager.isInteractive }.getOrDefault(true)
+                val cadence = dev.cluvex.zedsecure.domain.power.PowerPolicy.cadence(screenOn = awake)
+                waitMs = cadence.tickMs
+
+                val pollEvery = cadence.autoPollSeconds
+                if (autoSelectSession && elapsed - lastPollSec >= pollEvery) {
+                    lastPollSec = elapsed
+                    pollAutoSelect()
+                }
+
+                val (down, up) = if (FrontCore.isRunning && !carrierOnFront) FrontCore.readTrafficDelta() else when (kind) {
+                    VpnManager.KIND_XRAY, VpnManager.KIND_SNISPOOF -> XrayController.readTrafficDelta()
+
+                    VpnManager.KIND_PSIPHON -> uidTrafficDelta()
+                    VpnManager.KIND_OPENCONNECT -> { openConnect?.pokeStats(); openConnect?.trafficDelta() ?: (0L to 0L) }
+
+                    VpnManager.KIND_SINGBOX -> singBox?.let { engine ->
+                        val down = (engine.downlinkTotal - singBoxLastDown).coerceAtLeast(0)
+                        val up = (engine.uplinkTotal - singBoxLastUp).coerceAtLeast(0)
+                        singBoxLastDown = engine.downlinkTotal
+                        singBoxLastUp = engine.uplinkTotal
+                        down to up
+                    } ?: (0L to 0L)
+
+                    else -> XrayController.readTrafficDelta()
+                }
+                totalDown += down
+                totalUp += up
+
+                val downBps = down * 1000L / spanMs
+                val upBps = up * 1000L / spanMs
+                VpnManager.onMetrics(elapsed, downBps, upBps, totalDown, totalUp)
+                lastDownBps = downBps
+                lastUpBps = upBps
+                lastTotalDown = totalDown
+                lastTotalUp = totalUp
+
+                if (!awake) {
+                    wasAwake = false
+                    continue
+                }
+                val woke = !wasAwake
+                wasAwake = true
+                if (woke || elapsed - lastNotifySec >= cadence.notifySeconds) {
+                    lastNotifySec = elapsed
+                    if (showSpeed) {
+                        val key = notificationKey(downBps, upBps, totalDown, totalUp, elapsed)
+                        if (woke || key != shownKey) {
+                            shownKey = key
+                            notify(connectedNotification(downBps, upBps, totalDown, totalUp))
+                        }
+                    }
+                    ZedWidgetProvider.refresh(this@ZedVpnService)
+                }
+            }
+        }
+    }
+
+    private val notifyLock = Any()
+    @Volatile private var foregroundShown = false
+
+    private fun notify(notification: android.app.Notification) {
+        synchronized(notifyLock) {
+            if (!foregroundShown) return
+            getSystemService(NotificationManager::class.java)?.notify(VpnNotifications.NOTIFICATION_ID, notification)
+        }
+    }
+
+    private val statsWake = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private var screenReceiver: android.content.BroadcastReceiver? = null
+
+    private fun watchScreen() {
+        if (screenReceiver != null) return
+        val receiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                statsWake.trySend(Unit)
+            }
+        }
+        val filter = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        runCatching {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this, receiver, filter, androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+        }.onSuccess { screenReceiver = receiver }
+    }
+
+    private fun unwatchScreen() {
+        screenReceiver?.let { runCatching { unregisterReceiver(it) } }
+        screenReceiver = null
+    }
+
+    private fun notificationKey(downBps: Long, upBps: Long, totalDown: Long, totalUp: Long, elapsed: Int): String =
+        listOf(
+            dev.cluvex.zedsecure.ui.format.formatRate(downBps), dev.cluvex.zedsecure.ui.format.formatRate(upBps),
+            dev.cluvex.zedsecure.ui.format.formatBytes(totalDown), dev.cluvex.zedsecure.ui.format.formatBytes(totalUp),
+            remark, engineName, elapsed / 60,
+        ).joinToString("|")
+
+    private fun VpnService.Builder.applyAppRules(settings: AppSettings, selfInTunnel: Boolean = false) {
+        val self = packageName
+        if (!settings.perAppProxyEnabled) {
+            if (!selfInTunnel) runCatching { addDisallowedApplication(self) }
+            return
+        }
+        if (settings.perAppPackages.isEmpty()) {
+            if (settings.perAppBypassMode) {
+                // Exclude mode with an empty list = all apps, as labelled.
+                if (!selfInTunnel) runCatching { addDisallowedApplication(self) }
+                return
+            }
+            // Include mode with nothing selected must NOT silently become
+            // "all apps". Fail closed: only this app is allowed into the
+            // tunnel, so no user app is proxied until apps are picked.
+            Log.e(
+                TAG,
+                "Per-app include mode with no apps selected: refusing to tunnel all apps; " +
+                    "only $self is allowed. Select apps or switch per-app mode off.",
+            )
+            LogBus.append(
+                "E/Per-app include mode has no apps selected, so no app will use the tunnel. " +
+                    "Pick apps in Per-app proxy, or switch it off.",
+            )
+            runCatching { addAllowedApplication(self) }
+            return
+        }
+        if (settings.perAppBypassMode) {
+            (settings.perAppPackages + self).forEach { pkg ->
+                runCatching { addDisallowedApplication(pkg) }
+            }
+        } else {
+            settings.perAppPackages.forEach { pkg ->
+                if (pkg == self && !selfInTunnel) return@forEach
+                runCatching { addAllowedApplication(pkg) }
+            }
+            if (selfInTunnel && self !in settings.perAppPackages) {
+                runCatching { addAllowedApplication(self) }
+            }
+        }
+    }
+
+    /** App lists for the per-app front TUN, mirroring
+     *  SingBoxEngine.applyAppLists: assigned apps are always in the
+     *  tunnel, even in include/exclude per-app proxy modes. */
+    private fun VpnService.Builder.applyPerAppFrontAppRules(settings: AppSettings) {
+        val self = packageName
+        val assigned = perAppLanes.flatMap { it.packages }.toSet()
+        val userInclude = settings.perAppProxyEnabled && !settings.perAppBypassMode
+        val userExclude = settings.perAppProxyEnabled && settings.perAppBypassMode
+        if (userInclude) {
+            val allowed = (settings.perAppPackages + assigned - self).distinct()
+            if (allowed.isEmpty()) {
+                runCatching { addAllowedApplication(self) }
+            } else {
+                allowed.forEach { pkg -> runCatching { addAllowedApplication(pkg) } }
+            }
+            return
+        }
+        val disallowed = ((if (userExclude) settings.perAppPackages - assigned else emptySet()) + self)
+            .distinct()
+        disallowed.forEach { pkg -> runCatching { addDisallowedApplication(pkg) } }
+    }
+
+    private fun sniSpoofEdgeIp(configJson: String): String? = sniSpoofEdgeIpOrNull(configJson).also {
+        if (it == null) Log.w(TAG, "SNI-spoof: could not resolve the edge IP; it will NOT be excluded")
+        else Log.i(TAG, "SNI-spoof edge resolved to $it")
+    }
+
+    private fun sniSpoofEdgeIpOrNull(configJson: String): String? = runCatching {
+        val wrapper = JSONObject(configJson)
+        val sni = wrapper.optJSONObject("sni") ?: return null
+        val clean = sni.optString("cleanIp").orEmpty()
+        if (clean.isNotBlank()) return clean
+        val xray = wrapper.optJSONObject("xray") ?: return null
+        val host = readProxyOutbound(xray)?.first ?: return null
+        java.net.InetAddress.getByName(host).hostAddress
+    }.getOrNull()
+
+    /**
+     * [ipv6] is the settings toggle (carry v6 through the tunnel).
+     * The ::/0 capture itself is unconditional — with IPv6 off the
+     * captured traffic is dropped by the stack/front, never routed
+     * around the VPN. Only the LAN-bypass v6 split is toggle-gated:
+     * with IPv6 off, LAN v6 is captured-and-dropped too.
+     */
+    private fun VpnService.Builder.addLanAwareRoutes(
+        bypassLan: Boolean,
+        ipv6: Boolean,
+        excludeIp: String? = null,
+    ) {
+        if (excludeIp != null && Build.VERSION.SDK_INT >= 33) {
+            val excluded = runCatching {
+                excludeRoute(android.net.IpPrefix(java.net.InetAddress.getByName(excludeIp), 32))
+                true
+            }.getOrDefault(false)
+            if (excluded) {
+                Log.i(TAG, "excludeRoute: SNI-spoof edge $excludeIp kept off the tunnel")
+                if (bypassLan) {
+                    LAN_BYPASS_ROUTES.forEach { cidr ->
+                        val slash = cidr.indexOf('/')
+                        runCatching { addRoute(cidr.substring(0, slash), cidr.substring(slash + 1).toInt()) }
+                    }
+                } else {
+                    addRoute("0.0.0.0", 0)
+                }
+                runCatching { addRoute("::", 0) }
+                return
+            }
+        }
+
+        if (!bypassLan && excludeIp != null) {
+            val split = RouteSplit.defaultExcluding(excludeIp)
+            if (split.isNotEmpty()) {
+                Log.i(TAG, "routing around SNI-spoof edge $excludeIp (${split.size} routes)")
+                split.forEach { (addr, prefix) -> runCatching { addRoute(addr, prefix) } }
+                runCatching { addRoute("::", 0) }
+                return
+            }
+        }
+        if (bypassLan) {
+            LAN_BYPASS_ROUTES.forEach { cidr ->
+                val slash = cidr.indexOf('/')
+                runCatching { addRoute(cidr.substring(0, slash), cidr.substring(slash + 1).toInt()) }
+            }
+        } else {
+            addRoute("0.0.0.0", 0)
+        }
+        if (bypassLan && ipv6) {
+            addRoute("2000::", 3)
+            addRoute("fc00::", 18)
+        } else {
+            addRoute("::", 0)
+        }
+    }
+
+    private fun shouldBypassLan(settings: AppSettings, configJson: String, kind: String): Boolean =
+        when (settings.vpnBypassLan) {
+            VpnBypassLan.Bypass -> true
+            VpnBypassLan.NotBypass -> false
+            VpnBypassLan.FollowConfig ->
+                if (kind == VpnManager.KIND_XRAY || kind == VpnManager.KIND_SNISPOOF) {
+                    configRoutesPrivateDirect(configJson)
+                } else {
+                    RoutingMigration.effectiveRulesets(settings).any { rule ->
+                        rule.enabled && rule.outboundTag == RulesetItem.OUTBOUND_DIRECT &&
+                            (rule.domain.any(::isPrivateMatcher) || rule.ip.any(::isPrivateMatcher))
+                    }
+                }
+        }
+
+    private fun configRoutesPrivateDirect(configJson: String): Boolean = runCatching {
+        val root = JSONObject(configJson)
+
+        val xray = root.optJSONObject("xray") ?: root
+        val rules = xray.optJSONObject("routing")?.optJSONArray("rules") ?: return false
+        for (i in 0 until rules.length()) {
+            val rule = rules.optJSONObject(i) ?: continue
+            if (rule.optString("outboundTag") != "direct") continue
+            for (key in arrayOf("domain", "ip")) {
+                val arr = rule.optJSONArray(key) ?: continue
+                for (j in 0 until arr.length()) {
+                    if (isPrivateMatcher(arr.optString(j))) return true
+                }
+            }
+        }
+        false
+    }.getOrDefault(false)
+
+    private fun isPrivateMatcher(entry: String): Boolean =
+        entry == "geoip:private" || entry == "geosite:private" ||
+            entry == "192.168.0.0/16" || entry == "10.0.0.0/8" || entry == "172.16.0.0/12"
+
+    private fun watchNotificationSettings() {
+        notifSettingsJob?.cancel()
+        val repository = (application as dev.cluvex.zedsecure.ZedSecureApp).container.settingsRepository
+        notifSettingsJob = scope.launch {
+            repository.settings
+                .map { s ->
+                    listOf(s.speedInNotification, s.liveNotification, s.notifChip, s.notifStyle, s.appDesign, s.bento.palette, s.accentColor, s.dynamicColor)
+                }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    val s = repository.settings.value
+                    showSpeed = s.speedInNotification
+                    livePromotion = s.liveNotification
+                    notifChip = s.notifChip
+                    bentoCard = !s.liveNotification && s.notifStyle == dev.cluvex.zedsecure.domain.model.NotifStyle.Bento
+                    if (connected) notify(connectedNotification(lastDownBps, lastUpBps, lastTotalDown, lastTotalUp))
+                }
+        }
+    }
+
+    private fun stopEngines() {
+        stopLazyLaneWatcher()
+        geoReloadJob?.cancel()
+        geoReloadJob = null
+        notifSettingsJob?.cancel()
+        notifSettingsJob = null
+        statsJob?.cancel()
+        stopNetworkTypeWatch()
+        stopUnderlyingWatch()
+        stopAutoSelectSession()
+        // Front/Xray first: while they run, a dead engine SOCKS makes
+        // Xray flood app/dns EOF errors for the whole teardown.
+        XrayController.stop()
+        FrontCore.stop()
+        ZepTunCore.stop()
+        HevTunCore.stop()
+        psiphon?.stop(); psiphon = null
+        dnsTunnel?.stop(); dnsTunnel = null
+        masterDns?.stop(); masterDns = null
+        tor?.stop(); tor = null
+        aether?.stop(); aether = null
+        outerAether?.stop(); outerAether = null
+        lantern?.stop(); lantern = null
+        outerLantern?.stop(); outerLantern = null
+        geph?.stop(); geph = null
+        outerGeph?.stop(); outerGeph = null
+        firefox?.shutdown(); firefox = null
+        outerFirefox?.shutdown(); outerFirefox = null
+        appsScript?.shutdown(); appsScript = null
+        outerAppsScript?.shutdown(); outerAppsScript = null
+        ssh?.stop(); ssh = null
+        sniSpoof?.stop(); sniSpoof = null
+        wsTunnel?.stop(); wsTunnel = null
+        stopRakhsh()
+        openConnect?.stop(); openConnect = null
+        singBox?.stop(); singBox = null
+        outerPsiphon?.stop(); outerPsiphon = null
+        outerTor?.stop(); outerTor = null
+        outerSsh?.stop(); outerSsh = null
+        outerDnsTunnel?.stop(); outerDnsTunnel = null
+        outerMasterDns?.stop(); outerMasterDns = null
+    }
+
+    private fun resetSessionState() {
+        statsJob?.cancel()
+        statsJob = null
+        connected = false
+        connectWhen = 0L
+        crossInnerKind = null
+        carrierOnFront = false
+        // Never carry lanes from a previous session into a new start:
+        // every start path either sets them from its plan or rebuilds
+        // them on CMD_START (rebuildPerAppLanes).
+        perAppLanes = emptyList()
+
+        lastUidRx = -1L
+        lastUidTx = -1L
+    }
+
+    private val stopRequests = java.util.concurrent.atomic.AtomicInteger()
+
+    @Volatile private var startMark = 0
+
+    @Volatile private var lastCommandId = 0
+
+    @Volatile private var latestStopId = 0
+
+    @Volatile private var sealed = false
+
+    private val teardownLock = java.util.concurrent.locks.ReentrantLock()
+
+    private val teardownDone = teardownLock.newCondition()
+
+    private var teardownsPending = 0
+
+    private val teardownRunner = java.util.concurrent.ThreadPoolExecutor(
+        0, 1, 5L, java.util.concurrent.TimeUnit.SECONDS, java.util.concurrent.LinkedBlockingQueue<Runnable>(),
+    ) { task -> Thread(task, "zed-teardown") }
+
+    private val ownsEngines: Boolean
+        get() = current.let { it == null || it === this }
+
+    private fun stopEverything() {
+        if (!ownsEngines) {
+            LogBus.append("I/A newer session owns the tunnel; the old one is not stopping it")
+            return
+        }
+        if (reconnecting && !userStop && killSwitchEnabled && ensureKillSwitchTun()) {
+            holdTraffic(null)
+            return
+        }
+        stopRequests.incrementAndGet()
+        latestStopId = lastCommandId
+        stopHoldWatch()
+        reconnecting = false
+        localAuth = null
+        dev.cluvex.zedsecure.domain.config.LocalProxyAuth.end()
+        val tunToClose = tun
+        tun = null
+        connected = false
+        VpnManager.onDisconnected(keepError = !userStop)
+        statsJob?.cancel()
+        synchronized(notifyLock) { foregroundShown = false }
+        stopForeground(Service.STOP_FOREGROUND_REMOVE)
+        runCatching { getSystemService(NotificationManager::class.java)?.cancel(VpnNotifications.NOTIFICATION_ID) }
+        ZedWidgetProvider.refresh(this, force = true)
+
+        beginTeardown()
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            teardown(tunToClose)
+        } else {
+            runTeardown { teardown(tunToClose) }
+        }
+        // Domain/IP kill switch resumes blocklist-only mode after
+        // the main VPN stops, when enabled (hand-off back).
+        resumeBlocklistIfEnabled()
+    }
+
+    private fun dropLateStart() {
+        if (!ownsEngines) {
+            LogBus.append("I/A newer session owns the tunnel; ignoring a late start from the old one")
+            return
+        }
+        LogBus.append("I/Disconnect came while connecting; closing what was still starting")
+        val late = tun
+        tun = null
+        connected = false
+        VpnManager.onDisconnected(keepError = true)
+        beginTeardown()
+        runTeardown { teardown(late) }
+        resumeBlocklistIfEnabled()
+    }
+
+    private fun runTeardown(work: () -> Unit) {
+        runCatching { teardownRunner.execute { work() } }
+            .onFailure { Thread({ work() }, "zed-teardown").start() }
+    }
+
+    private fun beginTeardown() {
+        teardownLock.lock()
+        try {
+            teardownsPending++
+        } finally {
+            teardownLock.unlock()
+        }
+    }
+
+    private fun teardown(tunToClose: ParcelFileDescriptor?) {
+        val began = android.os.SystemClock.elapsedRealtime()
+        try {
+            if (ownsEngines) {
+                runCatching { stopEngines() }.onFailure { Log.w(TAG, "stopping the engines failed", it) }
+            }
+            runCatching { tunToClose?.close() }
+        } finally {
+            teardownLock.lock()
+            try {
+                teardownsPending = (teardownsPending - 1).coerceAtLeast(0)
+                teardownDone.signalAll()
+            } finally {
+                teardownLock.unlock()
+            }
+        }
+        val took = android.os.SystemClock.elapsedRealtime() - began
+        if (took >= SLOW_TEARDOWN_MS) LogBus.append("W/Disconnect: closing the engines took ${took}ms")
+        synchronized(notifyLock) {
+            if (!foregroundShown) {
+                runCatching { getSystemService(NotificationManager::class.java)?.cancel(VpnNotifications.NOTIFICATION_ID) }
+            }
+        }
+        // Keep the service alive when the blocklist TUN is about to
+        // resume in it (resumeBlocklistIfEnabled after stopEverything).
+        if (!blocklistResumePending()) {
+            val stopId = latestStopId
+            if (stopId == 0) stopSelf() else stopSelfResult(stopId)
+        }
+    }
+
+    private fun awaitTeardown() {
+        if (Looper.myLooper() == Looper.getMainLooper()) return
+        val deadline = android.os.SystemClock.elapsedRealtime() + TEARDOWN_WAIT_MS
+        teardownLock.lock()
+        try {
+            while (teardownsPending > 0) {
+                val left = deadline - android.os.SystemClock.elapsedRealtime()
+                if (left <= 0) {
+                    LogBus.append("W/Disconnect: the last session is still closing after ${TEARDOWN_WAIT_MS / 1000}s; connecting anyway")
+                    return
+                }
+                runCatching { teardownDone.await(left, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                    .onFailure { return }
+            }
+        } finally {
+            teardownLock.unlock()
+        }
+    }
+
+    private fun armTorBootstrapDeadline(bridged: java.util.concurrent.atomic.AtomicBoolean) {
+        scope.launch {
+            kotlinx.coroutines.delay(TOR_BOOTSTRAP_TIMEOUT_MS)
+            if (!bridged.get() && VpnManager.status.value.state.isTransitioning) {
+                LogBus.append("E/Tor bootstrap timed out after ${TOR_BOOTSTRAP_TIMEOUT_MS / 1000}s")
+                onTunnelFailed(getString(R.string.tor_bootstrap_timeout))
+            }
+        }
+    }
+
+    private fun ensureKillSwitchTun(): Boolean {
+        if (tun != null) return true
+        return runCatching {
+            val b = Builder()
+                .setSession(getString(R.string.kill_switch))
+                .setMtu(1400)
+                .addAddress("10.111.222.1", 32)
+                // v6 address too, so the ::/0 route actually captures
+                // (a route without an address leaves v6 source
+                // selection on the physical network).
+                .addAddress("fdfe:dcba:9876::1", 126)
+                .addRoute("0.0.0.0", 0)
+                .addRoute("::", 0)
+
+            runCatching { b.addDisallowedApplication(packageName) }
+            tun = b.establish()
+            tun != null
+        }.getOrElse {
+            Log.w(TAG, "kill-switch tun failed", it)
+            false
+        }
+    }
+
+    private fun onTunnelFailed(reason: String?) {
+        if (userStop || killSwitchActive || swappingCore) return
+        if (killSwitchEnabled && (connected || reconnecting) && ensureKillSwitchTun()) {
+            holdTraffic(reason)
+        } else {
+            if (reason != null) VpnManager.onError(reason)
+            stopEverything()
+        }
+    }
+
+    private fun holdTraffic(reason: String?) {
+        killSwitchActive = true
+        reconnecting = false
+        connected = false
+        stopEngines()
+        ensureKillSwitchTun()
+        VpnManager.onError(reason ?: getString(R.string.kill_switch))
+        runCatching {
+            notify(
+                notifications.build(
+                    server = remark,
+                    phase = VpnNotifications.Phase.Failed(
+                        reason = getString(R.string.notif_kill_switch_body),
+                    ),
+                    protocolLabel = protocolLabel(),
+                ),
+            )
+        }
+        ZedWidgetProvider.refresh(this, force = true)
+        watchForNetwork()
+        scheduleRetry(retryDelayMs)
+        retryDelayMs = (retryDelayMs * 2).coerceAtMost(RETRY_MAX_MS)
+    }
+
+    private fun watchForNetwork() {
+        if (holdWatch != null) return
+        val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return
+        val request = android.net.NetworkRequest.Builder()
+            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val callback = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                val fresh = holdNetworks.add(network)
+                if (fresh) networkCameBack()
+            }
+
+            override fun onCapabilitiesChanged(network: android.net.Network, caps: android.net.NetworkCapabilities) {
+                if (caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) && holdNetworks.add(network)) {
+                    networkCameBack()
+                }
+            }
+
+            override fun onLost(network: android.net.Network) {
+                holdNetworks.remove(network)
+            }
+        }
+        holdNetworks.clear()
+        runCatching { cm.registerNetworkCallback(request, callback) }
+            .onSuccess { holdWatch = callback }
+            .onFailure { Log.w(TAG, "kill-switch network watch unavailable", it) }
+    }
+
+    private fun networkCameBack() {
+        if (userStop) return
+        if (reconnecting) {
+            val running = android.os.SystemClock.elapsedRealtime() - attemptStartedAt
+            if (running < STALE_ATTEMPT_MS) return
+            LogBus.append("I/Kill switch: the network changed during a reconnect; starting it again")
+            retryDelayMs = RETRY_FIRST_MS
+            onTunnelFailed(null)
+            return
+        }
+        if (!killSwitchActive) return
+        retryDelayMs = RETRY_FIRST_MS
+        scheduleRetry(NETWORK_SETTLE_MS)
+    }
+
+    private fun stopHoldWatch() {
+        retryJob?.cancel()
+        retryJob = null
+        attemptJob?.cancel()
+        attemptJob = null
+        holdWatch?.let { cb ->
+            runCatching { getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) }
+        }
+        holdWatch = null
+        holdNetworks.clear()
+    }
+
+    private fun scheduleRetry(delayMs: Long) {
+        retryJob?.cancel()
+        retryJob = scope.launch {
+            delay(delayMs)
+            retryFromHold()
+        }
+    }
+
+    private fun retryFromHold() {
+        if (userStop || !killSwitchActive || reconnecting) return
+        if (holdWatch != null && holdNetworks.isEmpty()) {
+            LogBus.append("I/Kill switch: no network yet; reconnecting once one is back")
+            return
+        }
+        LogBus.append("I/Kill switch: reconnecting")
+        reconnecting = true
+        startMark = stopRequests.get()
+        attemptStartedAt = android.os.SystemClock.elapsedRealtime()
+        attemptJob?.cancel()
+        attemptJob = scope.launch {
+            delay(RECONNECT_ATTEMPT_MS)
+            if (reconnecting && !connected && !userStop) {
+                LogBus.append("W/Kill switch: the reconnect did not finish in ${RECONNECT_ATTEMPT_MS / 1000}s; trying again")
+                onTunnelFailed(null)
+            }
+        }
+        stage = VpnNotifications.Stage.Preparing
+        runCatching { notify(connectingNotification()) }
+        when (val plan = StartPlanner(this).planActive(allowProxyOnly = false)) {
+            is StartPlanner.Plan.Start -> {
+                VpnManager.onStarting(plan.remark)
+                remark = plan.remark
+                kind = plan.kind
+                engineName = plan.engine
+                proxyOnly = plan.proxyOnly
+                perAppLanes = plan.perAppLanes
+                startLaneEngines(plan.laneEngines) {
+                    startTunnel(plan.configJson, plan.socksPort, plan.kind)
+                }
+            }
+            is StartPlanner.Plan.Ikev2 -> holdTraffic(getString(R.string.engine_ikev2_needs_app))
+            is StartPlanner.Plan.Failure -> holdTraffic(plan.message)
+        }
+    }
+
+    override fun onRevoke() {
+        userStop = true
+        stopEverything()
+    }
+
+    override fun onDestroy() {
+        synchronized(notifyLock) {
+            foregroundShown = false
+            sealed = true
+        }
+        if (current === this) current = null
+        runCatching { getSystemService(NotificationManager::class.java)?.cancel(VpnNotifications.NOTIFICATION_ID) }
+        val leftover = tun
+        if (leftover != null) {
+            tun = null
+            connected = false
+            VpnManager.onDisconnected(keepError = true)
+            beginTeardown()
+            runTeardown { teardown(leftover) }
+        }
+        if (VpnSocketGuard.service === this) VpnSocketGuard.service = null
+        dev.cluvex.zedsecure.core.dialer.BrowserDialerManager.stop()
+        unwatchScreen()
+        XrayController.onCoreShutdown = null
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    override fun dump(fd: java.io.FileDescriptor, writer: java.io.PrintWriter, args: Array<out String>?) {
+        writer.println("engine=$kind tun=${tun != null} core=${XrayController.isRunning}")
+        writer.println("crypto=" + XrayController.cryptoAcceleration())
+        writer.println(ZepTunCore.stats())
+        writer.println()
+        writer.println(XrayController.runtimeReport(if (args?.contains("all") == true) 40 else 12))
+    }
+
+    private fun startInForeground(notification: android.app.Notification) {
+        runCatching { notifications.createChannel() }
+        synchronized(notifyLock) { foregroundShown = true }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(VpnNotifications.NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(VpnNotifications.NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun crossChainHasDnsTunnel(wrapper: String): Boolean = runCatching {
+        val o = JSONObject(wrapper)
+        val dns = setOf(VpnManager.KIND_DNS_TUNNEL, VpnManager.KIND_MASTERDNS)
+        o.optString("innerKind") in dns || o.optString("outerKind") in dns
+    }.getOrDefault(false)
+
+    private fun engineAlive(k: String?, outer: Boolean): Boolean = when (k) {
+        VpnManager.KIND_PSIPHON -> (if (outer) outerPsiphon else psiphon)?.isRunning == true
+        VpnManager.KIND_DNS_TUNNEL -> (if (outer) outerDnsTunnel else dnsTunnel)?.isRunning == true
+        VpnManager.KIND_MASTERDNS -> masterDns?.isRunning == true
+        VpnManager.KIND_TOR -> (if (outer) outerTor else tor)?.isRunning == true
+        VpnManager.KIND_SSH -> (if (outer) outerSsh else ssh)?.isRunning == true
+        VpnManager.KIND_AETHER -> (if (outer) outerAether else aether)?.isRunning == true
+        VpnManager.KIND_LANTERN -> (if (outer) outerLantern else lantern)?.isRunning == true
+        VpnManager.KIND_GEPH -> (if (outer) outerGeph else geph)?.isRunning == true
+        VpnManager.KIND_FIREFOX -> (if (outer) outerFirefox else firefox)?.isRunning == true
+        VpnManager.KIND_APPS_SCRIPT -> (if (outer) outerAppsScript else appsScript)?.isRunning == true
+        StartPlanner.KIND_RAKHSH -> rakhshStarted
+        else -> if (outer && carrierOnFront) FrontCore.isRunning else XrayController.isRunning
+    }
+
+    /**
+     * Start per-app lane engines (Aether/Firefox/Lantern/...) beside
+     * the main Xray, sequentially, each on its deterministic lane
+     * port. Any failure stops everything with a visible error —
+     * assigned apps never silently ride the main config.
+     */
+    /** True when [laneKind] is a lazy lane engine: its failure or
+     *  idle stop must not kill the main VPN; its apps stay
+     *  fail-closed on the dead lane inbound. */
+    private fun isLazyLaneKind(laneKind: String): Boolean =
+        lazyLaneEngines.any { it.kind == laneKind }
+
+    private fun laneEngineStartFailed(
+        outer: Boolean,
+        laneKind: String,
+        message: String,
+        onReady: (Int) -> Unit,
+    ) {
+        if (outer && isLazyLaneKind(laneKind)) {
+            LogBus.append(
+                "E/PerApp: lazy lane engine $laneKind failed to start: $message " +
+                    "(assigned apps stay blocked on their lane, main VPN unaffected)",
+            )
+            lazyLaneEngines.firstOrNull { it.kind == laneKind }?.let {
+                setLazyLaneState(it, dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Failed)
+            }
+            onReady(-1)
+        } else {
+            VpnManager.onError(message)
+            stopEverything()
+        }
+    }
+
+    private fun setLazyLaneState(
+        engine: StartPlanner.LaneEngine,
+        state: dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState,
+    ) {
+        lazyLaneStates[engine.profileId] = state
+        dev.cluvex.zedsecure.core.PerAppLaneState.set(engine.profileId, state)
+        LogBus.append("I/PerApp: lane ${engine.kind} (${engine.profileId}) -> $state")
+    }
+
+    /**
+     * Start per-app lane engines beside the main config. Eager mode
+     * (lazy toggle off): sequential, any failure stops everything.
+     * Lazy mode (default): register and return immediately; each
+     * engine starts on first use (foreground app via UsageStats
+     * when granted, else first flow through the front) and stops
+     * after ~3 min idle. Link/custom lanes are not engines and are
+     * unaffected either way.
+     */
+    private fun startLaneEngines(
+        engines: List<StartPlanner.LaneEngine>,
+        then: () -> Unit,
+    ) {
+        if (engines.isEmpty()) {
+            then()
+            return
+        }
+        val settings = (application as dev.cluvex.zedsecure.ZedSecureApp).container
+            .settingsRepository.settings.value
+        if (settings.perAppLazyLaneEngines) {
+            lazyLaneEngines = engines
+            engines.forEach {
+                setLazyLaneState(
+                    it,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Waiting,
+                )
+            }
+            LogBus.append(
+                "I/PerApp: lazy lane engines registered: " +
+                    engines.joinToString { it.kind + "@" + it.port } +
+                    " (start on first use, stop after ~3min idle)",
+            )
+            startLazyLaneWatcher()
+            then()
+            return
+        }
+        lazyLaneEngines = emptyList()
+        startLaneEnginesEager(engines, then)
+    }
+
+    private fun startLaneEnginesEager(
+        engines: List<StartPlanner.LaneEngine>,
+        then: () -> Unit,
+    ) {
+        if (engines.isEmpty()) {
+            then()
+            return
+        }
+        val settings = (application as dev.cluvex.zedsecure.ZedSecureApp).container
+            .settingsRepository.settings.value
+        val first = engines.first()
+        LogBus.append("I/PerApp: starting lane engine ${first.kind} on ${first.port}")
+        startCrossOuter(
+            first.kind, first.configJson, settings,
+            preferredPort = first.port, laneInstance = true,
+        ) { port ->
+            if (port != first.port) {
+                LogBus.append(
+                    "E/PerApp: lane engine ${first.kind} came up on $port, expected ${first.port}",
+                )
+                VpnManager.onError(getString(R.string.per_app_config_unresolvable))
+                stopEverything()
+            } else {
+                dev.cluvex.zedsecure.core.PerAppLaneState.set(
+                    first.profileId,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Eager,
+                )
+                startLaneEnginesEager(engines.drop(1), then)
+            }
+        }
+    }
+
+    /** Start one lazy lane engine now (triggered). Non-fatal. */
+    private fun startLazyLaneEngine(engine: StartPlanner.LaneEngine, trigger: String) {
+        val state = lazyLaneStates[engine.profileId]
+            ?: dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Waiting
+        if (!dev.cluvex.zedsecure.domain.config.LazyLanePolicy.shouldStart(state)) return
+        setLazyLaneState(
+            engine,
+            dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Starting,
+        )
+        lazyLaneLastSeen[engine.profileId] = System.currentTimeMillis()
+        LogBus.append("I/PerApp: lazy lane ${engine.kind} starting ($trigger)")
+        val settings = SettingsRepository(this).settings.value
+        startCrossOuter(
+            engine.kind, engine.configJson, settings,
+            preferredPort = engine.port, laneInstance = true,
+        ) { port ->
+            if (port == engine.port) {
+                lazyLaneLastSeen[engine.profileId] = System.currentTimeMillis()
+                setLazyLaneState(
+                    engine,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Running,
+                )
+            } else {
+                LogBus.append(
+                    "E/PerApp: lazy lane ${engine.kind} came up on $port, expected ${engine.port}",
+                )
+                setLazyLaneState(
+                    engine,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Failed,
+                )
+            }
+        }
+    }
+
+    /** Stop one lazy lane engine after idle. Main/other lanes and
+     *  link lanes are untouched; assigned apps fail closed until
+     *  the next trigger restarts it. */
+    private fun stopLazyLaneEngine(engine: StartPlanner.LaneEngine) {
+        setLazyLaneState(
+            engine,
+            dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Stopped,
+        )
+        LogBus.append("I/PerApp: lazy lane ${engine.kind} idle ~3min, stopping")
+        when (engine.kind) {
+            VpnManager.KIND_AETHER -> { outerAether?.stop(); outerAether = null }
+            VpnManager.KIND_LANTERN -> { outerLantern?.stop(); outerLantern = null }
+            VpnManager.KIND_GEPH -> { outerGeph?.stop(); outerGeph = null }
+            VpnManager.KIND_FIREFOX -> { outerFirefox?.shutdown(); outerFirefox = null }
+            VpnManager.KIND_APPS_SCRIPT -> { outerAppsScript?.shutdown(); outerAppsScript = null }
+            VpnManager.KIND_PSIPHON -> { outerPsiphon?.stop(); outerPsiphon = null }
+            VpnManager.KIND_TOR -> { outerTor?.stop(); outerTor = null }
+            VpnManager.KIND_SSH -> { outerSsh?.stop(); outerSsh = null }
+            VpnManager.KIND_DNS_TUNNEL -> { outerDnsTunnel?.stop(); outerDnsTunnel = null }
+            VpnManager.KIND_MASTERDNS -> { outerMasterDns?.stop(); outerMasterDns = null }
+        }
+    }
+
+    /**
+     * Lazy triggers + idle stop:
+     *  - first flow: sing-box connection events from the front
+     *    (package/outbound match), always available;
+     *  - foreground app: UsageStats polling, only when the user
+     *    granted usage access (starts the engine as the app opens,
+     *    before its first flow). Without it we log once and rely
+     *    on first-flow; traffic never leaks to main/direct either
+     *    way, the first flow(s) just wait/fail until the engine is up.
+     */
+    private fun startLazyLaneWatcher() {
+        SingBoxEngine.connectionListener = { app, outbound ->
+            val now = System.currentTimeMillis()
+            perAppLanes.forEach { lane ->
+                if (!dev.cluvex.zedsecure.domain.config.LazyLanePolicy
+                        .matchesConnection(lane, app, outbound)
+                ) {
+                    return@forEach
+                }
+                val engine = lazyLaneEngines.firstOrNull { it.profileId == lane.profileId }
+                    ?: return@forEach
+                lazyLaneLastSeen[engine.profileId] = now
+                startLazyLaneEngine(engine, "first flow from $app")
+            }
+        }
+        SingBoxEngine.watchConnectionsForLazy(true)
+        lazyLaneJob?.cancel()
+        lazyLaneJob = scope.launch {
+            var usageLogged = false
+            while (isActive) {
+                delay(LAZY_LANE_POLL_MS)
+                if (lazyLaneEngines.isEmpty()) break
+                val foreground = foregroundPackage()
+                if (foreground == null && !usageLogged) {
+                    usageLogged = true
+                    LogBus.append(
+                        "I/PerApp: usage access not granted; lazy lanes start on " +
+                            "first flow instead of app open (grant usage access in " +
+                            "Android settings for earlier start)",
+                    )
+                }
+                if (foreground != null) lazyForegroundPackage = foreground
+                val now = System.currentTimeMillis()
+                lazyLaneEngines.forEach { engine ->
+                    val lane = perAppLanes.firstOrNull { it.profileId == engine.profileId }
+                    val isForeground = lane != null &&
+                        lazyForegroundPackage in lane.packages
+                    if (isForeground) {
+                        lazyLaneLastSeen[engine.profileId] = now
+                        startLazyLaneEngine(engine, "app opened: $lazyForegroundPackage")
+                    }
+                    val state = lazyLaneStates[engine.profileId]
+                        ?: dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Waiting
+                    if (dev.cluvex.zedsecure.domain.config.LazyLanePolicy.shouldStop(
+                            state,
+                            lazyLaneLastSeen[engine.profileId] ?: 0L,
+                            now,
+                            isForeground,
+                        )
+                    ) {
+                        stopLazyLaneEngine(engine)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopLazyLaneWatcher() {
+        lazyLaneJob?.cancel()
+        lazyLaneJob = null
+        SingBoxEngine.connectionListener = null
+        SingBoxEngine.watchConnectionsForLazy(false)
+        lazyLaneEngines = emptyList()
+        lazyLaneStates.clear()
+        lazyLaneLastSeen.clear()
+        dev.cluvex.zedsecure.core.PerAppLaneState.clear()
+    }
+
+    /** Foreground package via UsageStats, or null without usage
+     *  access permission. */
+    private fun foregroundPackage(): String? {
+        val appOps = getSystemService(android.app.AppOpsManager::class.java) ?: return null
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(
+                android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                android.os.Process.myUid(),
+                packageName,
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            appOps.checkOpNoThrow(
+                android.app.AppOpsManager.OPSTR_GET_USAGE_STATS,
+                android.os.Process.myUid(),
+                packageName,
+            )
+        }
+        if (mode != android.app.AppOpsManager.MODE_ALLOWED) return null
+        val usage = getSystemService(android.app.usage.UsageStatsManager::class.java)
+            ?: return null
+        val now = System.currentTimeMillis()
+        val events = usage.queryEvents(now - LAZY_LANE_POLL_MS * 4, now)
+        val event = android.app.usage.UsageEvents.Event()
+        var foreground: String? = null
+        while (events.hasNextEvent()) {
+            events.getNextEvent(event)
+            if (event.eventType == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED) {
+                foreground = event.packageName
+            }
+        }
+        return foreground ?: lazyForegroundPackage.takeIf { it.isNotBlank() }
+    }
+
+    private fun startCrossChain(
+        wrapper: String,
+        descriptor: ParcelFileDescriptor,
+        tunMtu: Int,
+        settings: AppSettings,
+    ) {
+        val parsed = runCatching { JSONObject(wrapper) }.getOrNull()
+        if (parsed == null) {
+            VpnManager.onError(getString(R.string.config_invalid)); stopEverything(); return
+        }
+        val innerKind = parsed.optString("innerKind")
+        val outerKind = parsed.optString("outerKind")
+        val innerConfig = parsed.optString("inner")
+        val outerConfig = parsed.optString("outer")
+        crossInnerKind = innerKind
+        crossOuterKind = outerKind
+        Log.i(TAG, "cross chain: $innerKind through $outerKind")
+
+        startCrossOuter(outerKind, outerConfig, settings) { carrierPort ->
+            if (carrierPort <= 0) {
+                VpnManager.onError(getString(R.string.crosschain_outer_failed))
+                stopEverything()
+            } else {
+                Log.i(TAG, "cross chain: carrier up on $carrierPort")
+                startCrossInner(innerKind, innerConfig, carrierPort, descriptor, tunMtu, settings)
+            }
+        }
+    }
+
+    private fun startCrossOuter(
+        outerKind: String,
+        config: String,
+        settings: AppSettings,
+        preferredPort: Int = 0,
+        laneInstance: Boolean = false,
+        onReady: (Int) -> Unit,
+    ) {
+        when (outerKind) {
+            VpnManager.KIND_PSIPHON -> {
+                val bridged = java.util.concurrent.atomic.AtomicBoolean(false)
+                val socks = java.util.concurrent.atomic.AtomicInteger(LocalPorts.PSIPHON_SOCKS)
+                val c = PsiphonController(
+                    service = this,
+                    configJson = config,
+                    onSocksPort = { port -> socks.set(port) },
+
+                    onEstablished = {
+                        if (bridged.compareAndSet(false, true)) onReady(socks.get())
+                    },
+                    onStopped = { reason ->
+                        if (!isLazyLaneKind(VpnManager.KIND_PSIPHON)) onTunnelFailed(reason)
+                        else LogBus.append("I/PerApp: lazy psiphon lane stopped: $reason")
+                    },
+                )
+                outerPsiphon = c
+                if (!c.start()) { onReady(-1) }
+            }
+            VpnManager.KIND_TOR -> {
+                val bridged = java.util.concurrent.atomic.AtomicBoolean(false)
+                val torPort = if (preferredPort > 0) preferredPort
+                    else LocalPortPicker.pick(LocalPorts.TOR_SOCKS)
+                val c = dev.cluvex.zedsecure.core.tor.TorController(
+                    context = this,
+                    settings = settings,
+                    onBootstrapped = {
+                        if (bridged.compareAndSet(false, true)) onReady(torPort)
+                    },
+                    onProgress = { pct -> LogBus.append("I/Tor bootstrap $pct%") },
+                    onStopped = { reason ->
+                        if (!isLazyLaneKind(VpnManager.KIND_TOR)) onTunnelFailed(reason)
+                        else LogBus.append("I/PerApp: lazy tor lane stopped: $reason")
+                    },
+                    socksPort = torPort,
+                    instanceTag = if (laneInstance) "lane" else "",
+                )
+                outerTor = c
+                if (!c.start()) onReady(-1) else armTorBootstrapDeadline(bridged)
+            }
+            VpnManager.KIND_SSH -> {
+                val p = runCatching {
+                    kotlinx.serialization.json.Json.decodeFromString(
+                        dev.cluvex.zedsecure.domain.config.SshProfile.serializer(), config,
+                    )
+                }.getOrNull() ?: return onReady(-1)
+                scope.launch {
+                    val c = SshController(
+                        profile = p,
+                        cipher = settings.sshCipher,
+                        compression = settings.sshCompression,
+                        listenPort = if (preferredPort > 0) preferredPort else LocalPorts.SSH,
+                        maxListenPort = if (preferredPort > 0) preferredPort else LocalPorts.SSH_MAX,
+                    )
+                    outerSsh = c
+                    val port = c.start()
+                    if (port > 0) {
+                        onReady(port)
+                    } else {
+                        laneEngineStartFailed(
+                            outer = true, VpnManager.KIND_SSH,
+                            engineFailed(R.string.crosschain_outer_failed, c.lastError),
+                            onReady,
+                        )
+                    }
+                }
+            }
+            VpnManager.KIND_AETHER -> startAetherEngine(config, upstreamPort = null, tcpOnlyUpstream = false, outer = true, preferredPort = preferredPort, instanceTag = if (laneInstance) "lane" else "", onReady = onReady)
+            VpnManager.KIND_LANTERN -> startLanternEngine(outer = true, serverTag = lanternTagOf(config), preferredPort = preferredPort, instanceTag = if (laneInstance) "lane" else "", onReady = onReady)
+            VpnManager.KIND_GEPH -> startGephEngine(outer = true, configJson = config, preferredPort = preferredPort, instanceTag = if (laneInstance) "lane" else "", onReady = onReady)
+            VpnManager.KIND_FIREFOX -> startFirefoxEngine(outer = true, configJson = config, upstreamPort = null, preferredPort = preferredPort, onReady = onReady)
+            VpnManager.KIND_APPS_SCRIPT -> startAppsScriptEngine(outer = true, configJson = config, preferredPort = preferredPort, onReady = onReady)
+            VpnManager.KIND_DNS_TUNNEL -> {
+                val p = runCatching {
+                    kotlinx.serialization.json.Json.decodeFromString(
+                        dev.cluvex.zedsecure.domain.config.DnsTunnelProfile.serializer(), config,
+                    )
+                }.getOrNull() ?: return onReady(-1)
+                scope.launch {
+                    val c = DnsTunnelController(
+                        p,
+                        listenPort = if (preferredPort > 0) preferredPort else LocalPorts.DNS_TUNNEL,
+                        maxListenPort = if (preferredPort > 0) preferredPort else LocalPorts.DNS_TUNNEL_MAX,
+                        nativeLibDir = java.io.File(applicationInfo.nativeLibraryDir),
+                        workDir = java.io.File(filesDir, "dnscore"),
+                    )
+                    outerDnsTunnel = c
+                    onReady(c.start())
+                }
+            }
+
+            VpnManager.KIND_MASTERDNS -> {
+                val profile = runCatching {
+                    kotlinx.serialization.json.Json.decodeFromString(
+                        dev.cluvex.zedsecure.domain.config.MasterDnsProfile.serializer(), config,
+                    )
+                }.getOrNull() ?: return onReady(-1)
+                scope.launch {
+                    val c = MasterDnsController(
+                        profile, filesDir,
+                        listenPort = if (preferredPort > 0) preferredPort else LocalPorts.MASTER_DNS,
+                        maxListenPort = if (preferredPort > 0) preferredPort else LocalPorts.MASTER_DNS_MAX,
+                    )
+                    outerMasterDns = c
+                    val port = c.startWithAutoMethod(
+                        MASTERDNS_IDLE_TIMEOUT_MS, MASTERDNS_MAX_WAIT_MS,
+                    )
+                    if (port > 0) {
+                        onReady(port)
+                    } else if (!c.stopped) {
+                        laneEngineStartFailed(
+                            outer = true, VpnManager.KIND_MASTERDNS,
+                            masterDnsError(c), onReady,
+                        )
+                    } else {
+                        onReady(-1)
+                    }
+                }
+            }
+            else -> {
+                val carrierPort = LocalPortPicker.pick(LocalPorts.CHAIN_CARRIER)
+                val carrier = XrayJsonBuilder.withSocksPort(config, LocalPorts.XRAY_SOCKS, carrierPort)
+                val onFront = crossInnerKind !in ENGINE_INNERS
+                carrierOnFront = onFront
+                val started = if (onFront) FrontCore.start(this, carrier) else XrayController.start(carrier)
+                if (!started) {
+                    VpnManager.onError(coreStartError(if (onFront) FrontCore.lastError else XrayController.lastError))
+                    onReady(-1)
+                } else {
+                    onReady(carrierPort)
+                }
+            }
+        }
+    }
+
+    private fun startCrossInner(
+        innerKind: String,
+        config: String,
+        carrierPort: Int,
+        descriptor: ParcelFileDescriptor,
+        tunMtu: Int,
+        settings: AppSettings,
+    ) {
+        when (innerKind) {
+            VpnManager.KIND_AETHER -> startAetherEngine(
+                config,
+                upstreamPort = carrierPort,
+                tcpOnlyUpstream = crossOuterKind == VpnManager.KIND_TOR || crossOuterKind == VpnManager.KIND_PSIPHON ||
+                    crossOuterKind == VpnManager.KIND_LANTERN || crossOuterKind == VpnManager.KIND_GEPH ||
+                    crossOuterKind == VpnManager.KIND_FIREFOX ||
+                    crossOuterKind == VpnManager.KIND_APPS_SCRIPT,
+                outer = false,
+            ) { port -> bridgeEngine(descriptor, port, tunMtu, udp = true) }
+            VpnManager.KIND_FIREFOX -> startFirefoxEngine(
+                outer = false,
+                configJson = config,
+                upstreamPort = carrierPort,
+            ) { port ->
+                // Firefox is TCP-only: the front blocks UDP outright
+                // (udp = false), it never leaks around the tunnel.
+                bridgeEngine(descriptor, port, tunMtu, udp = false)
+            }
+            VpnManager.KIND_DNS_TUNNEL -> {
+                val p = runCatching {
+                    kotlinx.serialization.json.Json.decodeFromString(
+                        dev.cluvex.zedsecure.domain.config.DnsTunnelProfile.serializer(), config,
+                    )
+                }.getOrNull()
+                if (p == null) { VpnManager.onError(getString(R.string.config_invalid)); stopEverything(); return }
+                scope.launch {
+                    val c = DnsTunnelController(
+                        p,
+                        listenPort = LocalPorts.DNS_TUNNEL,
+                        maxListenPort = LocalPorts.DNS_TUNNEL_MAX,
+                        nativeLibDir = java.io.File(applicationInfo.nativeLibraryDir),
+                        workDir = java.io.File(filesDir, "dnscore"),
+                        upstreamSocks = "127.0.0.1:$carrierPort",
+                        upstreamSocksUser = "",
+                        upstreamSocksPass = "",
+                    )
+                    dnsTunnel = c
+                    bridgeEngine(descriptor, c.start(), tunMtu)
+                }
+            }
+            VpnManager.KIND_SSH -> {
+                val p = runCatching {
+                    kotlinx.serialization.json.Json.decodeFromString(
+                        dev.cluvex.zedsecure.domain.config.SshProfile.serializer(), config,
+                    )
+                }.getOrNull()
+                if (p == null) { VpnManager.onError(getString(R.string.config_invalid)); stopEverything(); return }
+                scope.launch {
+                    val c = SshController(
+                        profile = p,
+                        cipher = settings.sshCipher,
+                        compression = settings.sshCompression,
+                        listenPort = LocalPorts.SSH_OVER_DNS,
+                        maxListenPort = LocalPorts.SSH_OVER_DNS_MAX,
+                        proxySocksHost = "127.0.0.1",
+                        proxySocksPort = carrierPort,
+                    )
+                    ssh = c
+                    val port = c.start()
+                    if (port > 0) {
+                        bridgeEngine(descriptor, port, tunMtu)
+                    } else {
+                        VpnManager.onError(engineFailed(R.string.crosschain_inner_failed, c.lastError))
+                        stopEverything()
+                    }
+                }
+            }
+            VpnManager.KIND_TOR -> {
+                val bridged = java.util.concurrent.atomic.AtomicBoolean(false)
+                val torPort = LocalPortPicker.pick(LocalPorts.TOR_SOCKS, setOf(carrierPort))
+                val c = dev.cluvex.zedsecure.core.tor.TorController(
+                    context = this,
+                    settings = settings,
+                    onBootstrapped = {
+                        if (bridged.compareAndSet(false, true)) bridgeEngine(descriptor, torPort, tunMtu, onion = true)
+                    },
+                    onProgress = { pct -> LogBus.append("I/Tor bootstrap $pct%") },
+                    onStopped = { reason -> onTunnelFailed(reason) },
+                    upstreamSocksPort = carrierPort,
+                    socksPort = torPort,
+                )
+                tor = c
+                if (!c.start()) stopEverything() else armTorBootstrapDeadline(bridged)
+            }
+            VpnManager.KIND_PSIPHON -> {
+                val patched = runCatching {
+                    dev.cluvex.zedsecure.domain.config.PsiphonConfigBuilder
+                        .withUpstreamProxy(config, carrierPort)
+                }.getOrNull()
+                if (patched == null) { VpnManager.onError(getString(R.string.config_invalid)); stopEverything(); return }
+                val bridged = java.util.concurrent.atomic.AtomicBoolean(false)
+                val socks = java.util.concurrent.atomic.AtomicInteger(LocalPorts.PSIPHON_SOCKS)
+                val c = PsiphonController(
+                    service = this,
+                    configJson = patched,
+                    onSocksPort = { port -> socks.set(port) },
+                    onEstablished = {
+                        if (bridged.compareAndSet(false, true)) bridgeEngine(descriptor, socks.get(), tunMtu)
+                    },
+                    onStopped = { reason -> onTunnelFailed(reason) },
+                )
+                psiphon = c
+                if (!c.start()) stopEverything()
+            }
+
+            else -> {
+                val patched = runCatching {
+                    dev.cluvex.zedsecure.domain.config.XrayJsonBuilder
+                        .withCarrierProxy(config, carrierPort)
+                }.getOrNull()
+                if (patched == null) {
+                    VpnManager.onError(getString(R.string.config_invalid)); stopEverything(); return
+                }
+                val port = freePairFor(localProxyPort)
+                if (!XrayController.start(ported(patched, port))) {
+                    VpnManager.onError(coreStartError()); stopEverything(); return
+                }
+
+                if (perAppLanes.isNotEmpty()) {
+                    startPerAppFront(port, settings, descriptor)
+                } else if (bridge(descriptor, port, tunMtu, pipeline = true)) {
+                    VpnManager.activeSocksPort = port
+                    finishConnected()
+                } else {
+                    stopEverything()
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "ZedVpnService"
+
+        private val ENGINE_INNERS = setOf(
+            VpnManager.KIND_DNS_TUNNEL, VpnManager.KIND_SSH, VpnManager.KIND_TOR, VpnManager.KIND_PSIPHON,
+            VpnManager.KIND_AETHER, VpnManager.KIND_FIREFOX,
+        )
+
+        /** DoT + FCM: rejected fast on the Firefox path (see bridgeEngine). */
+        private const val FIREFOX_BLOCKED_PORTS = "853,5228-5230"
+
+        private const val ZEPTUN_PROOF_MS = 6_000L
+
+        private const val TEARDOWN_WAIT_MS = 15_000L
+
+        @Volatile private var current: ZedVpnService? = null
+
+        private const val SLOW_TEARDOWN_MS = 3_000L
+        private const val PORT_WAIT_MS = 4_000L
+        private const val PORT_RETRY_MS = 200L
+
+        private const val NETWORK_SETTLE_MS = 1_500L
+        private const val SWAP_POLL_MS = 100L
+        private const val SWAP_RETRY_MS = 1_000L
+        private const val RETRY_FIRST_MS = 3_000L
+        private const val RECONNECT_ATTEMPT_MS = 150_000L
+        private const val STALE_ATTEMPT_MS = 8_000L
+        private const val RETRY_MAX_MS = 60_000L
+
+
+        private const val LAZY_LANE_POLL_MS = 5_000L
+
+        private const val MASTERDNS_IDLE_TIMEOUT_MS = 90_000L
+
+        private const val MASTERDNS_MAX_WAIT_MS = 300_000L
+
+        private const val TOR_BOOTSTRAP_TIMEOUT_MS = 120_000L
+
+        private const val RAKHSH_READY_BUDGET_MS = 60_000L
+
+        private const val SNISPOOF_PORT = LocalPorts.SNI_SPOOF
+        private const val MTU = 1500
+
+        private val LAN_BYPASS_ROUTES = listOf(
+            "0.0.0.0/5", "8.0.0.0/7", "11.0.0.0/8", "12.0.0.0/6", "16.0.0.0/4",
+            "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/3", "160.0.0.0/5", "168.0.0.0/6",
+            "172.0.0.0/12", "172.32.0.0/11", "172.64.0.0/10", "172.128.0.0/9", "173.0.0.0/8",
+            "174.0.0.0/7", "176.0.0.0/4", "192.0.0.0/9", "192.128.0.0/11", "192.160.0.0/13",
+            "192.169.0.0/16", "192.170.0.0/15", "192.172.0.0/14", "192.176.0.0/12",
+            "192.192.0.0/10", "193.0.0.0/8", "194.0.0.0/7", "196.0.0.0/6", "200.0.0.0/5",
+            "208.0.0.0/4", "240.0.0.0/4",
+        )
+    }
+}
+
+/**
+ * JNI bridge to the embedded Rakhsh entry (librakhsh_jni.so, built
+ * from native/rakhsh-jni by tools/get-cores.sh, arm64 only). The
+ * native side keeps one runtime: [start] returns 0 when it started,
+ * a negative code when it refused (already running, bad config path),
+ * and [LOAD_FAILED] when the library is absent/unloadable on this
+ * device, which the planner/service report as "core unavailable".
+ */
+object RakhshNativeBridge {
+    const val LOAD_FAILED = -100
+
+    @Volatile private var loaded: Boolean? = null
+
+    fun isSupported(context: Context): Boolean =
+        java.io.File(context.applicationInfo.nativeLibraryDir, "librakhsh_jni.so")
+            .let { it.isFile && it.canExecute() }
+
+    private fun ensureLoaded(): Boolean {
+        loaded?.let { return it }
+        val ok = runCatching { System.loadLibrary("rakhsh_jni") }.isSuccess
+        loaded = ok
+        return ok
+    }
+
+    /** 0 = entry runtime started, negative = failure. */
+    fun start(configPath: String): Int =
+        if (!ensureLoaded()) LOAD_FAILED
+        else runCatching { nativeStart(configPath) }.getOrDefault(LOAD_FAILED)
+
+    fun stop() {
+        if (loaded == true) runCatching { nativeStop() }
+    }
+
+    private external fun nativeStart(configPath: String): Int
+
+    private external fun nativeStop(): Int
+}

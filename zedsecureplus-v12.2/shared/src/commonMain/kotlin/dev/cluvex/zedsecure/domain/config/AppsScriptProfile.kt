@@ -1,0 +1,141 @@
+package dev.cluvex.zedsecure.domain.config
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+
+/**
+ * Google Apps Script relay profile: Zyrln (ajavadinezhad/zyrln, MIT)
+ * and MasterHttpRelay share the same wire shape — a deployed Apps
+ * Script web app ("Anyone" access) whose AUTH_KEY the client sends
+ * with every request, reached domain-fronted through a Google host
+ * (SNI/Host split: TLS to [frontDomain], HTTP Host script.google.com).
+ *
+ * Two data planes exist upstream and both are implemented in
+ * AppsScriptController:
+ *  - tunnel: raw TCP ops (open/tx/rx/close, base64 data) forwarded by
+ *    the script to a VPS/Cloudflare exit. Only Zyrln scripts with an
+ *    exit configured answer these; a plain MasterHttpRelay script
+ *    cannot, which is why [MODE_AUTO] falls back to fetch.
+ *  - fetch: the script UrlFetchApp-fetches one HTTP request per call
+ *    and returns {s,h,b}. HTTPS destinations are terminated locally
+ *    (MITM with the in-app CA), so this mode needs the CA installed
+ *    in Android and only carries HTTP(S) — no UDP, no raw TCP.
+ *
+ * [scriptUrl] is the full https://script.google.com/macros/s/<id>/exec
+ * URL; a bare deployment id is accepted and expanded by [normalized].
+ * [authKey] is the script's AUTH_KEY. It lives in the profile like a
+ * VLESS uuid does — share/export carries it, treat it as a secret.
+ */
+@Serializable
+data class AppsScriptProfile(
+    val kind: String = KIND_ZYRLN,
+    val scriptUrl: String = "",
+    val authKey: String = "",
+    val frontDomain: String = DEFAULT_FRONT,
+    val mode: String = MODE_AUTO,
+) {
+    val isValid: Boolean get() = scriptIdOf(scriptUrl) != null && authKey.isNotBlank()
+
+    val label: String get() = if (kind == KIND_MASTER_HTTP_RELAY) "MasterHttpRelay" else "Zyrln"
+
+    /** Canonical exec URL, or "" when [scriptUrl] holds no usable id. */
+    val execUrl: String get() = scriptIdOf(scriptUrl)?.let { "https://script.google.com/macros/s/$it/exec" }.orEmpty()
+
+    fun normalized(): AppsScriptProfile = copy(
+        kind = if (kind == KIND_MASTER_HTTP_RELAY) KIND_MASTER_HTTP_RELAY else KIND_ZYRLN,
+        scriptUrl = execUrl.ifBlank { scriptUrl.trim() },
+        authKey = authKey.trim(),
+        frontDomain = frontDomain.trim().lowercase().ifBlank { DEFAULT_FRONT },
+        mode = when (mode) {
+            MODE_TUNNEL, MODE_FETCH -> mode
+            else -> MODE_AUTO
+        },
+    )
+
+    /** Zyrln's shareable config shape: {"url": "...", "key": "..."}. */
+    fun toImportJson(): String = Json.encodeToString(
+        JsonObject.serializer(),
+        JsonObject(
+            mapOf(
+                "url" to kotlinx.serialization.json.JsonPrimitive(execUrl.ifBlank { scriptUrl }),
+                "key" to kotlinx.serialization.json.JsonPrimitive(authKey),
+            ),
+        ),
+    )
+
+    companion object {
+        const val KIND_ZYRLN = "zyrln"
+        const val KIND_MASTER_HTTP_RELAY = "master_http_relay"
+
+        const val MODE_AUTO = "auto"
+        const val MODE_TUNNEL = "tunnel"
+        const val MODE_FETCH = "fetch"
+
+        const val DEFAULT_FRONT = "www.google.com"
+
+        private val DEPLOYMENT_ID = Regex("[A-Za-z0-9_-]{20,}")
+
+        /**
+         * The deployment id inside a full exec URL, a /macros/s/<id>/dev
+         * URL, or a bare id pasted on its own; null when none is there.
+         */
+        fun scriptIdOf(raw: String): String? {
+            val text = raw.trim().trim('"', '\'')
+            if (text.isEmpty()) return null
+            val marker = "/macros/s/"
+            val at = text.indexOf(marker)
+            if (at >= 0) {
+                val id = text.substring(at + marker.length).takeWhile { it.isLetterOrDigit() || it == '-' || it == '_' }
+                return id.takeIf { DEPLOYMENT_ID.matches(it) }
+            }
+            return text.takeIf { DEPLOYMENT_ID.matches(it) }
+        }
+
+        /**
+         * A pasted Zyrln/MasterHttpRelay config: {"url": ..., "key": ...}
+         * (aliases scriptUrl/authKey/deploymentId accepted). Null when
+         * the text is not that shape, so generic JSON import can proceed.
+         */
+        fun parseImportJson(text: String): AppsScriptProfile? {
+            val trimmed = text.trim()
+            if (!trimmed.startsWith("{")) return null
+            val obj = runCatching { Json.parseToJsonElement(trimmed).jsonObject }.getOrNull() ?: return null
+            fun field(vararg names: String): String? = names.firstNotNullOfOrNull { name ->
+                obj[name]?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+            }
+            val url = field("url", "scriptUrl", "script_url", "deploymentId", "deployment_id", "id")
+                ?: return null
+            val key = field("key", "authKey", "auth_key", "auth", "password") ?: return null
+            if (scriptIdOf(url) == null) return null
+            val kind = field("kind", "type")?.lowercase()
+            return AppsScriptProfile(
+                kind = if (kind != null && "master" in kind) KIND_MASTER_HTTP_RELAY else KIND_ZYRLN,
+                scriptUrl = url,
+                authKey = key,
+                frontDomain = field("front", "frontDomain", "front_domain") ?: DEFAULT_FRONT,
+                mode = field("mode") ?: MODE_AUTO,
+            ).normalized()
+        }
+    }
+}
+
+/**
+ * patterniha MITM-DomainFronting (GPL): a subscription of raw Xray
+ * JSON profiles (fragA / fragB / oob) whose MITM inbound signs with
+ * the user's own CA in mycert.crt / mycert.key (asset files next to
+ * the geo data). One-tap import is just this subscription; the CA is
+ * generated in-app (Platform.generateMitmCa) and must also be
+ * installed as an Android user CA for browsers to trust it.
+ */
+object MitmDomainFronting {
+    const val NAME = "MITM-DomainFronting"
+    const val SUBSCRIPTION_URL =
+        "https://raw.githubusercontent.com/patterniha/MITM-DomainFronting/main/Subscription/MITM-DomainFronting.json"
+    const val CERT_FILE = "mycert.crt"
+    const val KEY_FILE = "mycert.key"
+}
