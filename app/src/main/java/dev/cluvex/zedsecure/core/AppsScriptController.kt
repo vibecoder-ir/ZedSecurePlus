@@ -573,7 +573,7 @@ class AppsScriptController(
     private fun roundTrip(payload: String, timeoutMs: Int): String {
         val clean = profile ?: throw IOException("relay stopped")
         val exec = URI(clean.execUrl)
-        Log.i("MHR", "stage=relay-post front=${clean.frontDomain} host=${exec.host} timeoutMs=$timeoutMs")
+        Log.i("MHR", "stage=relay-post front=${clean.frontDomain} host=${exec.host} timeoutMs=$timeoutMs caFp=${MitmCa.state(context).fingerprintSha256.take(23)}")
         val first = frontedRequest(
             method = "POST",
             pathAndQuery = exec.rawPath + (exec.rawQuery?.let { "?$it" } ?: ""),
@@ -648,8 +648,17 @@ class AppsScriptController(
         val clean = profile ?: throw IOException("relay stopped")
         val front = clean.frontDomain
         var lastError: Exception? = null
-        val addresses = runCatching { InetAddress.getAllByName(front).toList() }
-            .getOrElse { throw IOException("cannot resolve front domain $front: ${it.message}") }
+        // Upstream MHR dials a pinned Google IP (google_ip
+        // 216.239.38.120) with SNI=front, Host=script.google.com.
+        // Resolving www.google.com locally can land on an edge that
+        // answers the Host/SNI split with a Google login HTML page
+        // (A54 log: relay ping returned fa HTML, script never hit).
+        val pinned = if (front == "www.google.com") listOf(
+            "216.239.38.120", "216.239.36.120", "216.239.34.120", "216.239.32.120",
+        ).map { InetAddress.getByName(it) } else emptyList()
+        val resolved = runCatching { InetAddress.getAllByName(front).toList() }.getOrDefault(emptyList())
+        val addresses = (pinned + resolved).distinctBy { it.hostAddress }
+        if (addresses.isEmpty()) throw IOException("cannot resolve front domain $front")
         for (address in addresses) {
             var raw: Socket? = null
             try {
