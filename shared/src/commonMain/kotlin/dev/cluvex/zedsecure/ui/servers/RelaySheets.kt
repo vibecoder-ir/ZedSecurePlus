@@ -3,6 +3,15 @@
 package dev.cluvex.zedsecure.ui.servers
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.Alignment
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -62,10 +71,48 @@ fun AppsScriptSheet(
     var importJson by remember { mutableStateOf("") }
     var scriptUrl by remember { mutableStateOf(initial?.scriptUrl ?: "") }
     var authKey by remember { mutableStateOf(initial?.authKey ?: "") }
-    var frontDomain by remember { mutableStateOf(initial?.frontDomain ?: AppsScriptProfile.DEFAULT_FRONT) }
+    var frontDomain by remember {
+        mutableStateOf(
+            initial?.frontDomain ?: if (initial?.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY) {
+                AppsScriptProfile.DEFAULT_MHR_FRONT
+            } else AppsScriptProfile.DEFAULT_FRONT,
+        )
+    }
     var mode by remember { mutableStateOf(initial?.mode ?: AppsScriptProfile.MODE_AUTO) }
+    // mhrv-rs v1.9.38 settings state
+    var mhrMode by remember { mutableStateOf(initial?.mhrMode ?: AppsScriptProfile.MHR_MODE_MITM) }
+    var googleIp by remember { mutableStateOf(initial?.googleIp ?: AppsScriptProfile.DEFAULT_GOOGLE_IP) }
+    var enabledSnis by remember { mutableStateOf(initial?.enabledSnis ?: AppsScriptProfile.DEFAULT_SNI_POOL) }
+    var customSnis by remember { mutableStateOf(initial?.customSnis ?: emptyList()) }
+    var customSniText by remember { mutableStateOf("") }
+    var sniResults by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
+    var verifyTls by remember { mutableStateOf(initial?.verifyUpstreamTls ?: true) }
+    var youtubeRelay by remember { mutableStateOf(initial?.youtubeThroughRelay ?: false) }
+    var logLevel by remember { mutableStateOf(initial?.logLevel ?: "info") }
+    var parallelRelay by remember { mutableStateOf((initial?.parallelRelay ?: 2).toFloat()) }
+    var blockQuic by remember { mutableStateOf(initial?.blockQuic ?: true) }
+    var blockStun by remember { mutableStateOf(initial?.blockStunTurn ?: true) }
+    var blockDoh by remember { mutableStateOf(initial?.blockDoh ?: true) }
+    var bypassDoh by remember { mutableStateOf(initial?.bypassDoh ?: false) }
+    var coalesceStep by remember { mutableStateOf((initial?.coalesceStepMs ?: 10).toFloat()) }
+    var coalesceMax by remember { mutableStateOf((initial?.coalesceMaxMs ?: 1004).toFloat()) }
+    var upstreamSocks5 by remember { mutableStateOf(initial?.upstreamSocks5 ?: "") }
+    var splitMode by remember { mutableStateOf(initial?.appSplitMode ?: AppsScriptProfile.SPLIT_ALL) }
+    var splitPackages by remember { mutableStateOf(initial?.appSplitPackages ?: emptyList()) }
+    var showAppPicker by remember { mutableStateOf(false) }
+    var installedApps by remember { mutableStateOf<List<dev.cluvex.zedsecure.ui.platform.InstalledApp>>(emptyList()) }
 
-    val draft = AppsScriptProfile(kind, scriptUrl, authKey, frontDomain, mode).normalized()
+    val draft = AppsScriptProfile(
+        kind = kind, scriptUrl = scriptUrl, authKey = authKey,
+        frontDomain = frontDomain, mode = mode, mhrMode = mhrMode,
+        googleIp = googleIp, enabledSnis = enabledSnis, customSnis = customSnis,
+        verifyUpstreamTls = verifyTls, youtubeThroughRelay = youtubeRelay,
+        logLevel = logLevel, parallelRelay = parallelRelay.toInt(),
+        blockQuic = blockQuic, blockStunTurn = blockStun, blockDoh = blockDoh,
+        bypassDoh = bypassDoh, coalesceStepMs = coalesceStep.toInt(),
+        coalesceMaxMs = coalesceMax.toInt(), upstreamSocks5 = upstreamSocks5,
+        appSplitMode = splitMode, appSplitPackages = splitPackages,
+    ).normalized()
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -115,6 +162,8 @@ fun AppsScriptSheet(
                         authKey = parsed.authKey
                         frontDomain = parsed.frontDomain
                         mode = parsed.mode
+                        googleIp = parsed.googleIp
+                        upstreamSocks5 = parsed.upstreamSocks5
                     }
                 },
                 shape = RoundedCornerShape(18.dp),
@@ -137,6 +186,206 @@ fun AppsScriptSheet(
                 selected = mode,
                 onSelect = { mode = it },
             )
+
+            if (kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY) {
+                Text(stringResource(Res.string.mhr_mode), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                PickerField(
+                    label = stringResource(Res.string.mhr_mode),
+                    options = listOf(
+                        AppsScriptProfile.MHR_MODE_MITM to stringResource(Res.string.mhr_mode_mitm),
+                        AppsScriptProfile.MHR_MODE_DIRECT to stringResource(Res.string.mhr_mode_direct),
+                        AppsScriptProfile.MHR_MODE_FULL_TUNNEL to stringResource(Res.string.mhr_mode_full),
+                    ),
+                    selected = mhrMode,
+                    onSelect = { mhrMode = it },
+                )
+                Text(stringResource(Res.string.mhr_network), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = googleIp, onValueChange = { googleIp = it },
+                        label = { Text(stringResource(Res.string.mhr_google_ip)) },
+                        singleLine = true, modifier = Modifier.weight(1f),
+                    )
+                    OutlinedTextField(
+                        value = frontDomain, onValueChange = { frontDomain = it },
+                        label = { Text(stringResource(Res.string.mhr_front_domain)) },
+                        singleLine = true, modifier = Modifier.weight(1f),
+                    )
+                }
+                TextButton(onClick = {
+                    scope.launch {
+                        val ip = withContext(Dispatchers.IO) {
+                            platform.resolveIpv4(frontDomain.ifBlank { "www.google.com" })
+                                ?: platform.resolveIpv4("www.google.com")
+                        }
+                        if (ip != null) {
+                            googleIp = ip
+                            platform.toast(getString(Res.string.mhr_detected, ip))
+                        } else {
+                            platform.toast(getString(Res.string.mhr_detect_failed))
+                        }
+                    }
+                }) { Text(stringResource(Res.string.mhr_autodetect)) }
+
+                Text(stringResource(Res.string.mhr_split), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(stringResource(Res.string.mhr_split_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                listOf(
+                    AppsScriptProfile.SPLIT_ALL to Res.string.mhr_split_all,
+                    AppsScriptProfile.SPLIT_ONLY to Res.string.mhr_split_only,
+                    AppsScriptProfile.SPLIT_EXCEPT to Res.string.mhr_split_except,
+                ).forEach { (value, label) ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = splitMode == value, onClick = { splitMode = value })
+                        Text(stringResource(label))
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(stringResource(Res.string.mhr_apps_selected, splitPackages.size))
+                    Spacer(Modifier.width(12.dp))
+                    TextButton(onClick = {
+                        showAppPicker = !showAppPicker
+                        if (showAppPicker && installedApps.isEmpty()) {
+                            scope.launch {
+                                installedApps = withContext(Dispatchers.IO) {
+                                    runCatching { platform.installedApps() }.getOrDefault(emptyList())
+                                        .filter { !it.isSystem }.sortedBy { it.label.lowercase() }
+                                }
+                            }
+                        }
+                    }) { Text(stringResource(Res.string.mhr_pick_apps)) }
+                }
+                if (showAppPicker) {
+                    installedApps.take(200).forEach { app ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = app.packageName in splitPackages,
+                                onCheckedChange = { checked ->
+                                    splitPackages = if (checked) {
+                                        (splitPackages + app.packageName).distinct()
+                                    } else splitPackages - app.packageName
+                                },
+                            )
+                            Text("${app.label} (${app.packageName})", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+
+                Text(stringResource(Res.string.mhr_sni_pool), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(stringResource(Res.string.mhr_sni_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                (AppsScriptProfile.DEFAULT_SNI_POOL + customSnis).distinct().forEach { sni ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = sni in enabledSnis,
+                            onCheckedChange = { checked ->
+                                enabledSnis = if (checked) (enabledSnis + sni).distinct() else enabledSnis - sni
+                            },
+                        )
+                        Text(sni, modifier = Modifier.weight(1f))
+                        sniResults[sni]?.let { ms ->
+                            Text(
+                                if (ms >= 0) stringResource(Res.string.mhr_sni_ok, "", ms).trim()
+                                else stringResource(Res.string.mhr_sni_fail, ""),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        TextButton(onClick = {
+                            scope.launch {
+                                val ms = withContext(Dispatchers.IO) { platform.testSni(googleIp, sni) }
+                                sniResults = sniResults + (sni to ms)
+                            }
+                        }) { Text(stringResource(Res.string.mhr_test)) }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = customSniText, onValueChange = { customSniText = it },
+                        label = { Text(stringResource(Res.string.mhr_custom_sni)) },
+                        singleLine = true, modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        enabled = customSniText.isNotBlank(),
+                        onClick = {
+                            val sni = customSniText.trim().lowercase()
+                            if (sni.isNotEmpty()) {
+                                customSnis = (customSnis + sni).distinct()
+                                enabledSnis = (enabledSnis + sni).distinct()
+                                customSniText = ""
+                            }
+                        },
+                    ) { Text(stringResource(Res.string.mhr_add)) }
+                }
+                TextButton(onClick = {
+                    scope.launch {
+                        val pool = (AppsScriptProfile.DEFAULT_SNI_POOL + customSnis).distinct()
+                        val results = withContext(Dispatchers.IO) {
+                            pool.associateWith { platform.testSni(googleIp, it) }
+                        }
+                        sniResults = results
+                    }
+                }) { Text(stringResource(Res.string.mhr_test_all)) }
+
+                Text(stringResource(Res.string.mhr_advanced), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                MhrSwitch(Res.string.mhr_verify_tls, Res.string.mhr_verify_tls_desc, verifyTls) { verifyTls = it }
+                MhrSwitch(Res.string.mhr_youtube, Res.string.mhr_youtube_desc, youtubeRelay) { youtubeRelay = it }
+                PickerField(
+                    label = stringResource(Res.string.mhr_log_level),
+                    options = listOf("debug", "info", "warn", "error").map { it to it },
+                    selected = logLevel,
+                    onSelect = { logLevel = it },
+                )
+                Text(stringResource(Res.string.mhr_parallel, parallelRelay.toInt()))
+                Slider(
+                    value = parallelRelay, onValueChange = { parallelRelay = it },
+                    valueRange = 1f..4f, steps = 2,
+                )
+                Text(stringResource(Res.string.mhr_parallel_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                MhrSwitch(Res.string.mhr_block_quic, Res.string.mhr_block_quic_desc, blockQuic) { blockQuic = it }
+                MhrSwitch(Res.string.mhr_block_stun, Res.string.mhr_block_stun_desc, blockStun) { blockStun = it }
+                MhrSwitch(Res.string.mhr_block_doh, Res.string.mhr_block_doh_desc, blockDoh) { blockDoh = it }
+                MhrSwitch(Res.string.mhr_bypass_doh, Res.string.mhr_bypass_doh_desc, bypassDoh) { bypassDoh = it }
+                Text(stringResource(Res.string.mhr_coalesce_step, coalesceStep.toInt()))
+                Slider(value = coalesceStep, onValueChange = { coalesceStep = it }, valueRange = 0f..100f)
+                Text(stringResource(Res.string.mhr_coalesce_max, coalesceMax.toInt()))
+                Slider(value = coalesceMax, onValueChange = { coalesceMax = it }, valueRange = 0f..2000f)
+                RelayField(upstreamSocks5, Res.string.mhr_upstream) { upstreamSocks5 = it }
+                Text(stringResource(Res.string.mhr_upstream_desc), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                var caStatus by remember { mutableStateOf(platform.mitmCaInfo()) }
+                Text(
+                    if (caStatus.present) {
+                        stringResource(Res.string.mitm_ca_status_present, caStatus.fingerprintSha256)
+                    } else stringResource(Res.string.mitm_ca_status_missing),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            val pick = platform.pickFileBytes() ?: return@launch
+                            val saved = withContext(Dispatchers.IO) {
+                                platform.importMitmCaFile(pick.name, pick.bytes)
+                            }
+                            caStatus = platform.mitmCaInfo()
+                            platform.toast(
+                                if (saved != null) getString(Res.string.mitm_ca_imported, saved)
+                                else getString(Res.string.mitm_ca_import_failed),
+                            )
+                        }
+                    },
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                ) { Text(stringResource(Res.string.mitm_ca_import)) }
+                Button(
+                    onClick = {
+                        scope.launch {
+                            withContext(Dispatchers.IO) { platform.installMitmCertificate() }
+                            caStatus = platform.mitmCaInfo()
+                        }
+                    },
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth().height(54.dp),
+                ) { Text(stringResource(Res.string.mhr_install_cert), fontWeight = FontWeight.SemiBold) }
+                Text(stringResource(Res.string.mhr_cert_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Text(
                 stringResource(Res.string.apps_script_deploy_warning),
                 style = MaterialTheme.typography.bodySmall,
@@ -166,7 +415,7 @@ fun AppsScriptSheet(
 
 /**
  * MITM-DomainFronting sheet: description, personal CA generation /
- * export (mycert.crt only — the key never leaves the app), Android
+ * export (zed-mitm-ca.crt only — the key never leaves the app), Android
  * install steps, and the one-tap subscription import (fragA/fragB/oob
  * raw JSON profiles).
  */
@@ -249,15 +498,16 @@ fun MitmSheet(
                     shape = RoundedCornerShape(18.dp),
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                 ) { Text(stringResource(Res.string.mitm_ca_export)) }
-                OutlinedButton(
+                Button(
                     onClick = {
-                        platform.mitmCaCertPem()?.let { pem ->
-                            platform.saveFile(MitmDomainFronting.CERT_FILE, "application/x-x509-ca-cert", pem)
+                        scope.launch {
+                            withContext(Dispatchers.IO) { platform.installMitmCertificate() }
+                            caInfo = platform.mitmCaInfo()
                         }
                     },
                     shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                ) { Text(stringResource(Res.string.mitm_ca_save)) }
+                    modifier = Modifier.fillMaxWidth().height(54.dp),
+                ) { Text(stringResource(Res.string.mhr_install_cert), fontWeight = FontWeight.SemiBold) }
                 OutlinedButton(
                     onClick = {
                         if (!confirmRegenerate) {
@@ -273,6 +523,30 @@ fun MitmSheet(
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                 ) { Text(stringResource(Res.string.mitm_ca_regenerate)) }
             }
+            Text(
+                if (caInfo.present) {
+                    stringResource(Res.string.mitm_ca_status_present, caInfo.fingerprintSha256)
+                } else stringResource(Res.string.mitm_ca_status_missing),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(
+                onClick = {
+                    scope.launch {
+                        val pick = platform.pickFileBytes() ?: return@launch
+                        val saved = withContext(Dispatchers.IO) {
+                            platform.importMitmCaFile(pick.name, pick.bytes)
+                        }
+                        caInfo = platform.mitmCaInfo()
+                        platform.toast(
+                            if (saved != null) getString(Res.string.mitm_ca_imported, saved)
+                            else getString(Res.string.mitm_ca_import_failed),
+                        )
+                    }
+                },
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+            ) { Text(stringResource(Res.string.mitm_ca_import)) }
             Text(
                 stringResource(Res.string.mitm_install_steps),
                 style = MaterialTheme.typography.bodySmall,
@@ -348,4 +622,20 @@ private fun RelayField(
         minLines = minLines,
         modifier = Modifier.fillMaxWidth(),
     )
+}
+
+
+@Composable
+private fun MhrSwitch(title: StringResource, desc: StringResource, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(title), style = MaterialTheme.typography.bodyLarge)
+            Text(
+                stringResource(desc),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
 }

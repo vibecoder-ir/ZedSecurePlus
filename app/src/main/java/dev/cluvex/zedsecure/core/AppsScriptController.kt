@@ -17,7 +17,15 @@ import java.net.URI
 import java.util.Base64
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
+import java.security.cert.X509Certificate
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
 import javax.net.ssl.SNIHostName
@@ -75,13 +83,31 @@ class AppsScriptController(
 
     /** Set after the first tunnel-open failure in auto mode. */
     @Volatile private var tunnelUnavailable: String? = null
+    private val sniCursor = AtomicInteger(0)
+
+    private fun logRank(level: String) = when (level) {
+        "debug" -> 0; "info" -> 1; "warn" -> 2; else -> 3
+    }
+    private fun mhr(level: String, msg: String) {
+        val min = logRank(profile?.logLevel ?: "info")
+        if (logRank(level) < min) return
+        when (level) {
+            "debug" -> Log.d("MHR", msg); "warn" -> Log.w("MHR", msg)
+            "error" -> Log.e("MHR", msg); else -> Log.i("MHR", msg)
+        }
+    }
+    private fun nextSni(clean: AppsScriptProfile): String {
+        val pool = clean.sniRotation
+        return pool[Math.floorMod(sniCursor.getAndIncrement(), pool.size)]
+    }
 
     val isRunning: Boolean get() = active.get()
 
     fun start(profile: AppsScriptProfile, socksPort: Int, httpPort: Int): Boolean {
         stop()
         val clean = profile.normalized()
-        Log.i("MHR", "stage=start kind=${clean.kind} mode=${clean.mode} front=${clean.frontDomain} socks=127.0.0.1:$socksPort http=127.0.0.1:$httpPort valid=${clean.isValid}")
+        this.profile = clean
+        mhr("info", "stage=start kind=${clean.kind} mode=${clean.mode} mhrMode=${clean.mhrMode} front=${clean.frontDomain} google_ip=${clean.googleIp} sniPool=${clean.sniRotation.size} verifyTls=${clean.verifyUpstreamTls} youtubeRelay=${clean.youtubeThroughRelay} log_level=${clean.logLevel} parallel_relay=${clean.parallelRelay} blockQuic=${clean.blockQuic} blockStun=${clean.blockStunTurn} blockDoh=${clean.blockDoh} bypassDoh=${clean.bypassDoh} coalesce=${clean.coalesceStepMs}/${clean.coalesceMaxMs}ms upstreamSocks5=${clean.upstreamSocks5.ifBlank { "direct" }} split=${clean.appSplitMode}:${clean.appSplitPackages.size} socks=127.0.0.1:$socksPort http=127.0.0.1:$httpPort valid=${clean.isValid}")
         if (!clean.isValid) {
             Log.e("MHR", "stage=config FAILED: no usable deployment id / auth key — check deployment URL/ID and AUTH_KEY")
             onStopped("Apps Script profile has no usable deployment id / auth key")
@@ -108,15 +134,19 @@ class AppsScriptController(
         pool.execute { acceptLoop(http) { handleHttpProxy(it) } }
         // Warm the script instance + surface a wrong key in the log
         // early; readiness itself is proven by awaitReady's real fetch.
-        pool.execute {
+        if (clean.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY &&
+            clean.mhrMode == AppsScriptProfile.MHR_MODE_DIRECT
+        ) {
+            mhr("info", "stage=ping skipped mode=direct (no relay)")
+        } else pool.execute {
             runCatching {
                 val reply = roundTrip(
                     JSONObject().put("k", clean.authKey)
                         .put("t", JSONObject().put("op", "ping")).toString(),
                     timeoutMs = 30_000,
                 )
-                Log.i("MHR", "stage=ping ok replyBytes=${reply.length}")
-            }.onFailure { Log.e("MHR", "stage=ping FAILED: ${it.message}") }
+                mhr("info", "stage=ping ok replyBytes=${reply.length}")
+            }.onFailure { mhr("error", "stage=ping FAILED: ${it.message}") }
         }
         return true
     }
@@ -204,6 +234,12 @@ class AppsScriptController(
         }
         val port = ((portBytes[0].toInt() and 0xff) shl 8) or (portBytes[1].toInt() and 0xff)
         if (command != 0x01) {
+            val why = when {
+                port == 443 && profile?.blockQuic == true -> "stage=block-quic"
+                port in STUN_PORTS && profile?.blockStunTurn == true -> "stage=block-stun-turn"
+                else -> "stage=udp-refused"
+            }
+            mhr("warn", "$why refusing SOCKS command $command to $host:$port (TCP only)")
             Log.w(TAG, "refusing SOCKS command $command to $host:$port — Apps Script relay carries TCP only, UDP unsupported")
             socksReply(output, 0x07)
             return
@@ -303,16 +339,46 @@ class AppsScriptController(
         reply: (Boolean) -> Unit,
     ) {
         val clean = profile ?: run { reply(false); return }
-        Log.i("MHR", "stage=connect target=$host:$port mode=${clean.mode}")
+        mhr("info", "stage=connect target=$host:$port mode=${clean.mode} mhrMode=${clean.mhrMode}")
+        if (port in STUN_PORTS && clean.blockStunTurn) {
+            mhr("warn", "stage=block-stun-turn refusing $host:$port")
+            reply(false); return
+        }
+        if (port == 853 && clean.bypassDoh) {
+            mhr("info", "stage=bypass-doh direct $host:853")
+            directRelay(client, input, host, port, reply); return
+        }
+        if (isDohHost(host) && clean.bypassDoh && !clean.blockDoh) {
+            mhr("info", "stage=bypass-doh direct $host:$port")
+            directRelay(client, input, host, port, reply); return
+        }
+        if (isDohHost(host) && clean.blockDoh) {
+            mhr("warn", "stage=block-doh refusing $host:$port (forces system DNS)")
+            reply(false); return
+        }
+        if (clean.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY &&
+            clean.mhrMode == AppsScriptProfile.MHR_MODE_DIRECT
+        ) {
+            mhr("info", "stage=direct target=$host:$port (no relay)")
+            directRelay(client, input, host, port, reply); return
+        }
+        if (!clean.youtubeThroughRelay && isYoutubeHost(host) && (port == 80 || port == 443)) {
+            mhr("info", "stage=youtube-direct target=$host:$port (SNI-rewrite/direct, not relay)")
+            directRelay(client, input, host, port, reply); return
+        }
         if (port == 853) {
             // Private DNS (DoT) cannot ride the fetch relay and must
             // never be sent to family/853: refuse fast so Android
             // falls back to plain DNS through the TUN dns-module.
-            Log.w("MHR", "stage=dns refusing DoT $host:853 (fetch relay is HTTP-only; use plain DNS, not family/853)")
+            mhr("warn", "stage=${if (clean.blockDoh) "block-doh" else "dns"} refusing DoT $host:853 (fetch relay is HTTP-only; use plain DNS, not family/853)")
             reply(false); return
         }
-        val wantTunnel = clean.mode == AppsScriptProfile.MODE_TUNNEL ||
-            (clean.mode == AppsScriptProfile.MODE_AUTO && tunnelUnavailable == null)
+        val wantTunnel = if (clean.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY) {
+            clean.mhrMode == AppsScriptProfile.MHR_MODE_FULL_TUNNEL
+        } else {
+            clean.mode == AppsScriptProfile.MODE_TUNNEL ||
+                (clean.mode == AppsScriptProfile.MODE_AUTO && tunnelUnavailable == null)
+        }
         if (wantTunnel) {
             val session = runCatching { tunnelOpen(host, port) }
             session.onSuccess { id ->
@@ -321,8 +387,10 @@ class AppsScriptController(
                 return
             }
             val reason = session.exceptionOrNull()?.message ?: "tunnel open failed"
-            if (clean.mode == AppsScriptProfile.MODE_TUNNEL) {
-                Log.e("MHR", "stage=tunnel-open FAILED target=$host:$port reason=$reason")
+            if (clean.mode == AppsScriptProfile.MODE_TUNNEL ||
+                clean.mhrMode == AppsScriptProfile.MHR_MODE_FULL_TUNNEL
+            ) {
+                mhr("error", "stage=tunnel-open FAILED target=$host:$port reason=$reason")
                 reply(false)
                 return
             }
@@ -340,7 +408,7 @@ class AppsScriptController(
         if (port == 443) {
             val sslContext = MitmCa.serverContext(context, host)
             if (sslContext == null) {
-                Log.e("MITM", "stage=ca FAILED target=$host reason=no-personal-ca hint=generate CA in MITM sheet, export mycert.crt, install as Android CA certificate")
+                Log.e("MITM", "stage=ca FAILED target=$host reason=no-personal-ca hint=generate CA in MITM sheet, export zed-mitm-ca.crt, install as Android CA certificate")
                 return
             }
             val tls = sslContext.socketFactory.createSocket(client, host, port, true) as SSLSocket
@@ -348,7 +416,7 @@ class AppsScriptController(
             tls.soTimeout = HANDSHAKE_TIMEOUT_MS
             runCatching { tls.startHandshake() }
                 .onFailure {
-                    Log.e("MITM", "stage=tls-handshake FAILED target=$host reason=${it.message} hint=CA not trusted by this app/browser — install mycert.crt as Android CA certificate (Settings > Security > Install from device storage > CA certificate); apps with pinning will still fail")
+                    Log.e("MITM", "stage=tls-handshake FAILED target=$host reason=${it.message} hint=CA not trusted by this app/browser — install zed-mitm-ca.crt as Android CA certificate (Settings > Security > Install from device storage > CA certificate); apps with pinning will still fail")
                     return
                 }
             tls.soTimeout = 0
@@ -362,6 +430,81 @@ class AppsScriptController(
         } else {
             relayHttp(client, input, client.getOutputStream(), scheme = "http", authority = host)
         }
+    }
+
+    private fun isYoutubeHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h == "youtube.com" || h.endsWith(".youtube.com") || h == "youtu.be" ||
+            h.endsWith(".youtu.be") || h == "ytimg.com" || h.endsWith(".ytimg.com") ||
+            h.endsWith(".googlevideo.com")
+    }
+    private fun isDohHost(host: String): Boolean = host.lowercase() in DOH_HOSTS
+
+    /** Direct TCP (Direct mode / YouTube / Bypass DoH), via upstream SOCKS5 if set. */
+    private fun directRelay(client: Socket, input: InputStream, host: String, port: Int, reply: (Boolean) -> Unit) {
+        val upstream = runCatching { dialUpstream(host, port) }.getOrElse {
+            mhr("error", "stage=direct FAILED target=$host:$port reason=${it.message}")
+            reply(false); return
+        }
+        reply(true)
+        val closed = AtomicBoolean(false)
+        pool.execute {
+            runCatching {
+                val buf = ByteArray(32 * 1024)
+                while (active.get() && !closed.get()) {
+                    val n = input.read(buf); if (n < 0) break
+                    upstream.outputStream.write(buf, 0, n); upstream.outputStream.flush()
+                }
+            }
+            closed.set(true); runCatching { upstream.shutdownOutput() }
+        }
+        runCatching {
+            val buf = ByteArray(32 * 1024)
+            val upIn = upstream.inputStream; val out = client.getOutputStream()
+            while (active.get() && !closed.get()) {
+                val n = upIn.read(buf); if (n < 0) break
+                out.write(buf, 0, n); out.flush()
+            }
+        }
+        closed.set(true); runCatching { upstream.close() }
+    }
+
+    /** Dial host:port direct (protected) or through upstream_socks5. */
+    private fun dialUpstream(host: String, port: Int): Socket {
+        val clean = profile
+        val upstream = clean?.upstreamSocks5.orEmpty()
+        if (upstream.isBlank()) {
+            val socket = Socket(); socket.tcpNoDelay = true
+            if (!protectSocket(socket)) throw IOException("VpnService.protect failed")
+            socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            return socket
+        }
+        val upHost = upstream.substringBeforeLast(':')
+        val upPort = upstream.substringAfterLast(':').toInt()
+        mhr("debug", "stage=upstream-socks5 via=$upstream target=$host:$port")
+        val socket = Socket(); socket.tcpNoDelay = true
+        if (!protectSocket(socket)) throw IOException("VpnService.protect failed")
+        socket.connect(InetSocketAddress(upHost, upPort), CONNECT_TIMEOUT_MS)
+        socket.soTimeout = HANDSHAKE_TIMEOUT_MS
+        val out = socket.outputStream; val inp = socket.inputStream
+        out.write(byteArrayOf(0x05, 0x01, 0x00)); out.flush()
+        val greet = readExactly(inp, 2) ?: throw IOException("upstream SOCKS5 no greeting")
+        if (greet[1].toInt() != 0x00) throw IOException("upstream SOCKS5 auth refused")
+        val hostBytes = host.encodeToByteArray()
+        val req = ByteArrayOutputStream()
+        req.write(byteArrayOf(0x05, 0x01, 0x00, 0x03, hostBytes.size.toByte()))
+        req.write(hostBytes); req.write(port shr 8); req.write(port and 0xff)
+        out.write(req.toByteArray()); out.flush()
+        val head = readExactly(inp, 4) ?: throw IOException("upstream SOCKS5 no reply")
+        if (head[1].toInt() != 0x00) throw IOException("upstream SOCKS5 connect refused code=${head[1].toInt() and 0xff}")
+        val addrLen = when (head[3].toInt() and 0xff) {
+            0x01 -> 4; 0x04 -> 16
+            0x03 -> inp.read().also { if (it < 0) throw IOException("upstream SOCKS5 truncated") }
+            else -> throw IOException("upstream SOCKS5 bad address type")
+        }
+        readExactly(inp, addrLen + 2) ?: throw IOException("upstream SOCKS5 truncated reply")
+        socket.soTimeout = 0
+        return socket
     }
 
     // -- Fetch relay (MITM HTTP) ------------------------------------------
@@ -435,7 +578,7 @@ class AppsScriptController(
             headers.entries.firstOrNull { it.key.equals("content-type", true) }
                 ?.let { payload.put("ct", it.value) }
         }
-        val raw = roundTrip(payload.toString(), timeoutMs = FETCH_TIMEOUT_MS)
+        val raw = parallelRoundTrip(payload.toString(), FETCH_TIMEOUT_MS)
         val obj = parseRelayJson(raw)
         obj.optString("e").takeIf { it.isNotEmpty() }?.let { throw IOException("relay error: $it") }
         val status = obj.optInt("s", 502)
@@ -453,6 +596,27 @@ class AppsScriptController(
         val decoded = obj.optString("b").takeIf { it.isNotEmpty() }
             ?.let { Base64.getDecoder().decode(it) } ?: ByteArray(0)
         return FetchResponse(status, responseHeaders, decoded)
+    }
+
+    /** parallel_relay fan-out: N copies race, first success wins. */
+    private fun parallelRoundTrip(payload: String, timeoutMs: Int): String {
+        val n = (profile?.parallelRelay ?: 1).coerceIn(1, 4)
+        if (n == 1) return roundTrip(payload, timeoutMs)
+        mhr("debug", "stage=parallel-relay fanout=$n")
+        val latch = CountDownLatch(1)
+        val result = AtomicReference<String?>()
+        val failure = AtomicReference<Exception?>()
+        repeat(n) {
+            pool.execute {
+                runCatching { roundTrip(payload, timeoutMs) }
+                    .onSuccess { if (result.compareAndSet(null, it)) latch.countDown() }
+                    .onFailure { failure.compareAndSet(null, it as? Exception ?: IOException(it.message)) }
+            }
+        }
+        if (!latch.await(timeoutMs.toLong() + 5_000, TimeUnit.MILLISECONDS)) {
+            throw failure.get() ?: IOException("parallel relay timed out fanout=$n")
+        }
+        return result.get() ?: throw (failure.get() ?: IOException("parallel relay failed"))
     }
 
     private fun writeFetchResponse(output: OutputStream, method: String, response: FetchResponse, close: Boolean) {
@@ -512,10 +676,30 @@ class AppsScriptController(
         val uploader = pool.submit {
             val buffer = ByteArray(TUNNEL_CHUNK)
             try {
+                val stepMs = profile?.coalesceStepMs ?: 0
+                val maxMs = profile?.coalesceMaxMs ?: 0
                 while (active.get() && !closed.get()) {
-                    val read = input.read(buffer)
+                    var read = input.read(buffer)
                     if (read < 0) break
                     if (read == 0) continue
+                    if (stepMs > 0 && maxMs > 0 && read < buffer.size) {
+                        // Coalesce: wait stepMs slices up to maxMs for more
+                        // bytes before one tx op (mhrv-rs coalesce).
+                        val deadline = System.currentTimeMillis() + maxMs
+                        client.soTimeout = stepMs
+                        try {
+                            while (read < buffer.size && System.currentTimeMillis() < deadline) {
+                                val more = try {
+                                    input.read(buffer, read, buffer.size - read)
+                                } catch (e: java.net.SocketTimeoutException) { break }
+                                if (more < 0) break
+                                if (more == 0) break
+                                read += more
+                                if (input.available() == 0) break
+                            }
+                        } finally { client.soTimeout = 0 }
+                        mhr("debug", "stage=coalesce bytes=$read step=${stepMs}ms max=${maxMs}ms")
+                    }
                     val reply = tunnelOp(
                         JSONObject().put("op", "tx").put("id", id)
                             .put("data", Base64.getEncoder().encodeToString(buffer.copyOf(read))),
@@ -646,31 +830,48 @@ class AppsScriptController(
         timeoutMs: Int,
     ): Triple<Int, List<Pair<String, String>>, ByteArray> {
         val clean = profile ?: throw IOException("relay stopped")
-        val front = clean.frontDomain
+        val front = if (clean.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY) {
+            nextSni(clean)
+        } else clean.frontDomain
+        mhr("debug", "stage=fronted sni=$front google_ip=${clean.googleIp} verifyTls=${clean.verifyUpstreamTls}")
         var lastError: Exception? = null
         // Upstream MHR dials a pinned Google IP (google_ip
         // 216.239.38.120) with SNI=front, Host=script.google.com.
         // Resolving www.google.com locally can land on an edge that
         // answers the Host/SNI split with a Google login HTML page
         // (A54 log: relay ping returned fa HTML, script never hit).
-        val pinned = if (front == "www.google.com") listOf(
+        val pinned = (listOf(clean.googleIp) + listOf(
             "216.239.38.120", "216.239.36.120", "216.239.34.120", "216.239.32.120",
-        ).map { InetAddress.getByName(it) } else emptyList()
+        )).distinct().map { InetAddress.getByName(it) }
         val resolved = runCatching { InetAddress.getAllByName(front).toList() }.getOrDefault(emptyList())
         val addresses = (pinned + resolved).distinctBy { it.hostAddress }
         if (addresses.isEmpty()) throw IOException("cannot resolve front domain $front")
         for (address in addresses) {
             var raw: Socket? = null
             try {
-                raw = Socket()
-                raw.tcpNoDelay = true
-                if (!protectSocket(raw)) throw IOException("VpnService.protect failed")
-                raw.connect(InetSocketAddress(address, 443), CONNECT_TIMEOUT_MS)
-                val tls = (SSLSocketFactory.getDefault() as SSLSocketFactory)
-                    .createSocket(raw, front, 443, true) as SSLSocket
+                raw = if (clean.upstreamSocks5.isNotBlank()) {
+                    dialUpstream(address.hostAddress, 443)
+                } else {
+                    Socket().apply {
+                        tcpNoDelay = true
+                        if (!protectSocket(this)) throw IOException("VpnService.protect failed")
+                        connect(InetSocketAddress(address, 443), CONNECT_TIMEOUT_MS)
+                    }
+                }
+                val factory = if (clean.verifyUpstreamTls) {
+                    SSLSocketFactory.getDefault() as SSLSocketFactory
+                } else {
+                    val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+                        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                    })
+                    SSLContext.getInstance("TLS").apply { init(null, trustAll, null) }.socketFactory
+                }
+                val tls = factory.createSocket(raw, front, 443, true) as SSLSocket
                 tls.useClientMode = true
                 tls.sslParameters = tls.sslParameters.apply {
-                    endpointIdentificationAlgorithm = "HTTPS"
+                    endpointIdentificationAlgorithm = if (clean.verifyUpstreamTls) "HTTPS" else null
                     serverNames = listOf(SNIHostName(front))
                     if (android.os.Build.VERSION.SDK_INT >= 29) {
                         applicationProtocols = arrayOf("http/1.1")
@@ -822,6 +1023,11 @@ class AppsScriptController(
         const val MAX_PROXY_BODY = 32 * 1024 * 1024
         const val MAX_RELAY_BODY = 48 * 1024 * 1024
         val REDIRECT_STATUSES = setOf(301, 302, 303, 307, 308)
+        val STUN_PORTS = setOf(3478, 5349, 19302)
+        val DOH_HOSTS = setOf(
+            "cloudflare-dns.com", "dns.google", "dns.quad9.net", "doh.opendns.com",
+            "dns.adguard-dns.com", "mozilla.cloudflare-dns.com", "family.cloudflare-dns.com",
+        )
         val REQUEST_SKIP_HEADERS = setOf(
             "host", "connection", "proxy-connection", "proxy-authorization",
             "content-length", "transfer-encoding", "accept-encoding", "keep-alive",

@@ -140,11 +140,24 @@ object PerAppFront {
      * and rejects it in routing — fail-closed instead of bypassing
      * the VPN on a v6 network.
      */
+    /** mhrv-rs front options when the main is MasterHttpRelay. */
+    data class MhrFront(
+        val splitMode: String = AppsScriptProfile.SPLIT_ALL,
+        val splitPackages: List<String> = emptyList(),
+        val blockQuic: Boolean = true,
+        val blockStunTurn: Boolean = true,
+        val blockDoh: Boolean = true,
+        val bypassDoh: Boolean = false,
+    )
+
+    const val DIRECT_TAG = "mhr-direct"
+
     fun build(
         lanes: List<Lane>,
         defaultXrayPort: Int,
         ipv6: Boolean = true,
         auth: LocalProxyAuth.Credentials? = LocalProxyAuth.current,
+        mhr: MhrFront? = null,
     ): String {
         val root = buildJsonObject {
             putJsonObject("log") { put("level", "info") }
@@ -181,6 +194,9 @@ object PerAppFront {
             putJsonArray("outbounds") {
                 lanes.forEach { lane -> add(socksOutbound(lane.outboundTag, lane.xrayPort, auth)) }
                 add(socksOutbound(DEFAULT_TAG, defaultXrayPort, auth))
+                if (mhr != null) addJsonObject {
+                    put("type", "direct"); put("tag", DIRECT_TAG)
+                }
             }
             putJsonObject("route") {
                 putJsonArray("rules") {
@@ -192,6 +208,58 @@ object PerAppFront {
                     // lane can claim the flow. The Xray lane behind it
                     // applies the same rule again as its first rule.
                     add(SingBoxConfigs.adultRule())
+                    if (mhr != null) {
+                        if (mhr.blockQuic) addJsonObject {
+                            put("network", "udp"); put("port", 443); put("action", "reject")
+                        }
+                        if (mhr.blockStunTurn) addJsonObject {
+                            putJsonArray("port") { add(3478); add(5349); add(19302) }
+                            put("action", "reject")
+                        }
+                        if (mhr.bypassDoh && !mhr.blockDoh) {
+                            addJsonObject {
+                                putJsonArray("domain") {
+                                    listOf("cloudflare-dns.com", "dns.google", "dns.quad9.net",
+                                        "doh.opendns.com", "dns.adguard-dns.com",
+                                        "mozilla.cloudflare-dns.com", "family.cloudflare-dns.com")
+                                        .forEach { add(it) }
+                                }
+                                put("outbound", DIRECT_TAG)
+                            }
+                            addJsonObject { put("port", 853); put("outbound", DIRECT_TAG) }
+                        } else if (mhr.blockDoh) {
+                            addJsonObject {
+                                putJsonArray("domain") {
+                                    listOf("cloudflare-dns.com", "dns.google", "dns.quad9.net",
+                                        "doh.opendns.com", "dns.adguard-dns.com",
+                                        "mozilla.cloudflare-dns.com", "family.cloudflare-dns.com")
+                                        .forEach { add(it) }
+                                }
+                                put("action", "reject")
+                            }
+                            addJsonObject { put("port", 853); put("action", "reject") }
+                        }
+                        // App splitting (after adult/blocks, before lanes):
+                        // only-selected -> others direct; all-except -> selected direct.
+                        if (mhr.splitPackages.isNotEmpty()) {
+                            when (mhr.splitMode) {
+                                AppsScriptProfile.SPLIT_ONLY -> addJsonObject {
+                                    putJsonArray("package_name") {
+                                        // sing-box has no not-package; handled by
+                                        // final=direct below + selected->default rule.
+                                        mhr.splitPackages.forEach { add(it) }
+                                    }
+                                    put("outbound", DEFAULT_TAG)
+                                }
+                                AppsScriptProfile.SPLIT_EXCEPT -> addJsonObject {
+                                    putJsonArray("package_name") {
+                                        mhr.splitPackages.forEach { add(it) }
+                                    }
+                                    put("outbound", DIRECT_TAG)
+                                }
+                            }
+                        }
+                    }
                     lanes.forEach { lane ->
                         addJsonObject {
                             putJsonArray("package_name") { lane.packages.forEach { add(it) } }
@@ -211,7 +279,12 @@ object PerAppFront {
                         }
                     }
                 }
-                put("final", DEFAULT_TAG)
+                put(
+                    "final",
+                    if (mhr?.splitMode == AppsScriptProfile.SPLIT_ONLY &&
+                        mhr.splitPackages.isNotEmpty()
+                    ) DIRECT_TAG else DEFAULT_TAG,
+                )
                 put("auto_detect_interface", true)
             }
         }

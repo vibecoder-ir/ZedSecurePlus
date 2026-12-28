@@ -150,6 +150,19 @@ fun AssetsScreen(
                                         message = getString(Res.string.assets_custom_pick_failed)
                                     pick.bytes.isEmpty() ->
                                         message = getString(Res.string.assets_custom_empty_file)
+                                    pick.name.lowercase().let {
+                                        it.endsWith(".crt") || it.endsWith(".key") ||
+                                            it.endsWith(".cer") || it.endsWith(".pem")
+                                    } -> {
+                                        // PattNG MITM flow: CA pair auto-saves
+                                        // into assets, no name/save picker.
+                                        val saved = platform.importMitmCaFile(pick.name, pick.bytes)
+                                        message = if (saved != null) {
+                                            getString(Res.string.mitm_ca_imported, saved)
+                                        } else {
+                                            getString(Res.string.mitm_ca_import_failed)
+                                        }
+                                    }
                                     pick.bytes.size > GeoAssets.MAX_CUSTOM_BYTES ->
                                         message = getString(Res.string.assets_custom_too_large)
                                     else -> {

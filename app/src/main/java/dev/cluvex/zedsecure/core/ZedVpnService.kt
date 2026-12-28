@@ -69,6 +69,7 @@ class ZedVpnService : VpnService() {
     private var firefox: FirefoxController? = null
     private var outerFirefox: FirefoxController? = null
     private var appsScript: AppsScriptController? = null
+    @Volatile private var mainMhrProfile: dev.cluvex.zedsecure.domain.config.AppsScriptProfile? = null
     private var outerAppsScript: AppsScriptController? = null
     private var ssh: SshController? = null
     private var sniSpoof: SniSpoofController? = null
@@ -1274,6 +1275,16 @@ class ZedVpnService : VpnService() {
         val frontJson = dev.cluvex.zedsecure.domain.config.DomainKillSwitch.mergeIntoSingBox(
             dev.cluvex.zedsecure.domain.config.PerAppFront.build(
                 perAppLanes, defaultPort, ipv6 = settings.enableIpv6, auth = localAuth,
+                mhr = mainMhrProfile?.let {
+                    dev.cluvex.zedsecure.domain.config.PerAppFront.MhrFront(
+                        splitMode = it.appSplitMode,
+                        splitPackages = it.appSplitPackages,
+                        blockQuic = it.blockQuic,
+                        blockStunTurn = it.blockStunTurn,
+                        blockDoh = it.blockDoh,
+                        bypassDoh = it.bypassDoh,
+                    )
+                },
             ),
             killSwitchLists(settings),
         )
@@ -1788,6 +1799,12 @@ class ZedVpnService : VpnService() {
         }.getOrNull()?.normalized()?.takeIf { it.isValid }
 
     private fun startAppsScript(descriptor: ParcelFileDescriptor?, tunMtu: Int, configJson: String) {
+        mainMhrProfile = appsScriptProfileOf(configJson)?.takeIf {
+            it.kind == dev.cluvex.zedsecure.domain.config.AppsScriptProfile.KIND_MASTER_HTTP_RELAY
+        }
+        mainMhrProfile?.let {
+            LogBus.append("I/MHR: stage=front-options split=${it.appSplitMode}:${it.appSplitPackages.size} blockQuic=${it.blockQuic} blockStun=${it.blockStunTurn} blockDoh=${it.blockDoh} bypassDoh=${it.bypassDoh}")
+        }
         startAppsScriptEngine(outer = false, configJson = configJson) { port ->
             // TCP only (tunnel ops / HTTP fetch): the routing front
             // blocks UDP instead of leaking it around Google.
@@ -2004,7 +2021,11 @@ class ZedVpnService : VpnService() {
             VpnManager.onError(coreStartError(FrontCore.lastError))
             stopEverything(); return
         }
-        if (perAppLanes.isNotEmpty()) {
+        val mhrSplitNeedsFront = mainMhrProfile != null &&
+            mainMhrProfile!!.appSplitMode !=
+                dev.cluvex.zedsecure.domain.config.AppsScriptProfile.SPLIT_ALL &&
+            mainMhrProfile!!.appSplitPackages.isNotEmpty()
+        if (perAppLanes.isNotEmpty() || mhrSplitNeedsFront) {
             // Engine main + lanes: sing-box front owns the TUN
             // (adopting the descriptor established in startTunnel),
             // default -> this engine front, lanes -> lane inbounds

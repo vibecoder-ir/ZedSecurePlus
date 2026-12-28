@@ -37,8 +37,35 @@ data class AppsScriptProfile(
     val authKey: String = "",
     val frontDomain: String = DEFAULT_FRONT,
     val mode: String = MODE_AUTO,
+    // mhrv-rs v1.9.38 settings (MasterHttpRelay), all effective.
+    val mhrMode: String = MHR_MODE_MITM,
+    val googleIp: String = DEFAULT_GOOGLE_IP,
+    val enabledSnis: List<String> = DEFAULT_SNI_POOL,
+    val customSnis: List<String> = emptyList(),
+    val verifyUpstreamTls: Boolean = true,
+    val youtubeThroughRelay: Boolean = false,
+    val logLevel: String = "info",
+    val parallelRelay: Int = 2,
+    val blockQuic: Boolean = true,
+    val blockStunTurn: Boolean = true,
+    val blockDoh: Boolean = true,
+    val bypassDoh: Boolean = false,
+    val coalesceStepMs: Int = 10,
+    val coalesceMaxMs: Int = 1004,
+    val upstreamSocks5: String = "",
+    val appSplitMode: String = SPLIT_ALL,
+    val appSplitPackages: List<String> = emptyList(),
 ) {
-    val isValid: Boolean get() = scriptIdOf(scriptUrl) != null && authKey.isNotBlank()
+    val isValid: Boolean get() =
+        (kind == KIND_MASTER_HTTP_RELAY && mhrMode == MHR_MODE_DIRECT) ||
+            (scriptIdOf(scriptUrl) != null && authKey.isNotBlank())
+
+    /** Enabled SNI pool in rotation order (front first). */
+    val sniRotation: List<String> get() {
+        val pool = (enabledSnis + customSnis).map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }.distinct()
+        return if (pool.isEmpty()) listOf(frontDomain) else pool
+    }
 
     val label: String get() = if (kind == KIND_MASTER_HTTP_RELAY) "MasterHttpRelay" else "Zyrln"
 
@@ -54,6 +81,23 @@ data class AppsScriptProfile(
             MODE_TUNNEL, MODE_FETCH -> mode
             else -> MODE_AUTO
         },
+        mhrMode = when (mhrMode) {
+            MHR_MODE_DIRECT, MHR_MODE_FULL_TUNNEL -> mhrMode
+            else -> MHR_MODE_MITM
+        },
+        googleIp = googleIp.trim().takeIf { IPV4.matches(it) } ?: DEFAULT_GOOGLE_IP,
+        enabledSnis = enabledSnis.map { it.trim().lowercase() }.filter { HOSTNAME.matches(it) }.distinct(),
+        customSnis = customSnis.map { it.trim().lowercase() }.filter { HOSTNAME.matches(it) }.distinct(),
+        logLevel = logLevel.lowercase().takeIf { it in LOG_LEVELS } ?: "info",
+        parallelRelay = parallelRelay.coerceIn(1, 4),
+        coalesceStepMs = coalesceStepMs.coerceIn(0, 100),
+        coalesceMaxMs = coalesceMaxMs.coerceIn(0, 5000),
+        upstreamSocks5 = upstreamSocks5.trim().takeIf { it.isNotEmpty() && it != "0" && SOCKS5.matches(it) } ?: "",
+        appSplitMode = when (appSplitMode) {
+            SPLIT_ONLY, SPLIT_EXCEPT -> appSplitMode
+            else -> SPLIT_ALL
+        },
+        appSplitPackages = appSplitPackages.map { it.trim() }.filter { it.isNotEmpty() }.distinct(),
     )
 
     /** Zyrln's shareable config shape: {"url": "...", "key": "..."}. */
@@ -76,6 +120,28 @@ data class AppsScriptProfile(
         const val MODE_FETCH = "fetch"
 
         const val DEFAULT_FRONT = "www.google.com"
+        const val DEFAULT_MHR_FRONT = "ww.google.com"
+        const val DEFAULT_GOOGLE_IP = "216.239.38.120"
+
+        const val MHR_MODE_MITM = "apps_script_mitm"
+        const val MHR_MODE_DIRECT = "direct"
+        const val MHR_MODE_FULL_TUNNEL = "full_tunnel"
+
+        const val SPLIT_ALL = "all"
+        const val SPLIT_ONLY = "only_selected"
+        const val SPLIT_EXCEPT = "all_except_selected"
+
+        val LOG_LEVELS = setOf("debug", "info", "warn", "error")
+        val DEFAULT_SNI_POOL = listOf(
+            "ww.google.com", "www.google.com", "mail.google.com", "drive.google.com",
+            "docs.google.com", "calendar.google.com", "accounts.google.com",
+            "scholar.google.com", "maps.google.com", "chat.google.com",
+            "translate.google.com", "play.google.com", "lens.google.com",
+            "chromewebstore.google.com",
+        )
+        private val IPV4 = Regex("""(\d{1,3}\.){3}\d{1,3}""")
+        private val HOSTNAME = Regex("""[a-z0-9.-]+\.[a-z]{2,}""")
+        private val SOCKS5 = Regex("""[A-Za-z0-9._-]+:\d{1,5}""")
 
         private val DEPLOYMENT_ID = Regex("[A-Za-z0-9_-]{20,}")
 
@@ -117,8 +183,10 @@ data class AppsScriptProfile(
                 kind = if (kind != null && "master" in kind) KIND_MASTER_HTTP_RELAY else KIND_ZYRLN,
                 scriptUrl = url,
                 authKey = key,
-                frontDomain = field("front", "frontDomain", "front_domain") ?: DEFAULT_FRONT,
+                frontDomain = field("front", "frontDomain", "front_domain", "frontDomain") ?: DEFAULT_FRONT,
                 mode = field("mode") ?: MODE_AUTO,
+                googleIp = field("google_ip", "googleIp") ?: DEFAULT_GOOGLE_IP,
+                upstreamSocks5 = field("upstream_socks5", "upstreamSocks5") ?: "",
             ).normalized()
         }
     }
@@ -127,7 +195,7 @@ data class AppsScriptProfile(
 /**
  * patterniha MITM-DomainFronting (GPL): a subscription of raw Xray
  * JSON profiles (fragA / fragB / oob) whose MITM inbound signs with
- * the user's own CA in mycert.crt / mycert.key (asset files next to
+ * the user's own CA in zed-mitm-ca.crt / zed-mitm-ca.key (asset files next to
  * the geo data). One-tap import is just this subscription; the CA is
  * generated in-app (Platform.generateMitmCa) and must also be
  * installed as an Android user CA for browsers to trust it.
@@ -136,6 +204,11 @@ object MitmDomainFronting {
     const val NAME = "MITM-DomainFronting"
     const val SUBSCRIPTION_URL =
         "https://raw.githubusercontent.com/patterniha/MITM-DomainFronting/main/Subscription/MITM-DomainFronting.json"
-    const val CERT_FILE = "mycert.crt"
-    const val KEY_FILE = "mycert.key"
+    const val CERT_FILE = "zed-mitm-ca.crt"
+    const val KEY_FILE = "zed-mitm-ca.key"
+    // Legacy names patterniha MITM raw configs reference; MitmCa keeps
+    // copies under these names in the asset dir for compatibility,
+    // and migrates an existing old pair to the zed-mitm-ca names.
+    const val LEGACY_CERT_FILE = "mycert.crt"
+    const val LEGACY_KEY_FILE = "mycert.key"
 }

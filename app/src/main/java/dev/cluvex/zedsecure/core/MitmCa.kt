@@ -38,7 +38,7 @@ import org.bouncycastle.asn1.DERUTF8String
 import org.bouncycastle.asn1.DERUTCTime
 
 /**
- * The user's own MITM CA (mycert.crt / mycert.key), generated in-app
+ * The user's own MITM CA (zed-mitm-ca.crt / zed-mitm-ca.key), generated in-app
  * instead of patterniha's certificate_generator.bat / a website.
  *
  * The pair lives in filesDir/assets — the directory XrayController
@@ -49,7 +49,7 @@ import org.bouncycastle.asn1.DERUTCTime
  * install covers both.
  *
  * The private key never leaves the app files dir except through an
- * explicit user export; the UI shares only mycert.crt by default.
+ * explicit user export; the UI shares only zed-mitm-ca.crt by default.
  */
 object MitmCa {
     private const val TAG = "MitmCa"
@@ -71,6 +71,33 @@ object MitmCa {
 
     fun keyFile(context: Context): File = File(assetDir(context), MitmDomainFronting.KEY_FILE)
 
+    /**
+     * Migrate a pre-rename mycert.crt/mycert.key pair to
+     * zed-mitm-ca.crt/.key (same CA, installed trust keeps working),
+     * and keep legacy-name copies so patterniha MITM raw configs
+     * that reference mycert.* still resolve in the asset dir.
+     */
+    private fun migrateLegacy(context: Context) {
+        val dir = assetDir(context)
+        val newCrt = File(dir, MitmDomainFronting.CERT_FILE)
+        val newKey = File(dir, MitmDomainFronting.KEY_FILE)
+        val oldCrt = File(dir, MitmDomainFronting.LEGACY_CERT_FILE)
+        val oldKey = File(dir, MitmDomainFronting.LEGACY_KEY_FILE)
+        runCatching {
+            if (!newCrt.isFile && oldCrt.isFile) {
+                oldCrt.copyTo(newCrt, overwrite = false)
+                Log.i(TAG, "migrated ${MitmDomainFronting.LEGACY_CERT_FILE} -> ${MitmDomainFronting.CERT_FILE}")
+            }
+            if (!newKey.isFile && oldKey.isFile) {
+                oldKey.copyTo(newKey, overwrite = false)
+                Log.i(TAG, "migrated ${MitmDomainFronting.LEGACY_KEY_FILE} -> ${MitmDomainFronting.KEY_FILE}")
+            }
+            // Raw-config compatibility copies (canonical pair is zed-mitm-ca.*).
+            if (newCrt.isFile) newCrt.copyTo(oldCrt, overwrite = true)
+            if (newKey.isFile) newKey.copyTo(oldKey, overwrite = true)
+        }.onFailure { Log.w(TAG, "CA rename migration failed: ${it.message}") }
+    }
+
     fun state(context: Context): State {
         val material = load(context) ?: return State(present = false)
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(material.cert.encoded)
@@ -84,6 +111,7 @@ object MitmCa {
 
     /** Existing pair, or null when missing/unreadable. Never regenerates. */
     fun load(context: Context): Material? {
+        migrateLegacy(context)
         val crt = certFile(context)
         val key = keyFile(context)
         if (!crt.isFile || !key.isFile) return null
@@ -93,12 +121,12 @@ object MitmCa {
             val cert = CertificateFactory.getInstance("X.509")
                 .generateCertificate(ByteArrayInputStream(certPem.encodeToByteArray())) as X509Certificate
             Material(cert, parsePrivateKey(keyPem), certPem, keyPem)
-        }.onFailure { Log.w(TAG, "stored mycert pair unreadable: ${it.message}") }.getOrNull()
+        }.onFailure { Log.w(TAG, "stored zed-mitm-ca pair unreadable: ${it.message}") }.getOrNull()
     }
 
     /**
      * Generates a fresh RSA-2048 CA (CA:TRUE, keyCertSign) and writes
-     * mycert.crt/mycert.key. Refuses to overwrite an existing pair
+     * zed-mitm-ca.crt/zed-mitm-ca.key. Refuses to overwrite an existing pair
      * unless [force] — replacing the CA silently breaks every browser
      * that trusted the old one.
      */
@@ -124,9 +152,41 @@ object MitmCa {
         val keyPem = pem("PRIVATE KEY", pair.private.encoded)
         writeAtomically(certFile(context), certPem)
         writeAtomically(keyFile(context), keyPem)
+        migrateLegacy(context)
         leafContexts.clear()
         Log.i(TAG, "generated personal MITM CA ${cert.subjectX500Principal.name}")
         state(context)
+    }
+
+    /**
+     * Import one CA file (registry/PattNG flow): a .crt/.cer/.pem
+     * certificate or .key private key, auto-saved into assets as
+     * zed-mitm-ca.crt/.key. Content wins over the file name.
+     * Returns the canonical name, or null when unusable.
+     */
+    fun importFile(context: Context, name: String, bytes: ByteArray): String? {
+        val text = runCatching { bytes.decodeToString() }.getOrNull() ?: return null
+        val lower = name.lowercase()
+        val isCert = "BEGIN CERTIFICATE" in text ||
+            lower.endsWith(".crt") || lower.endsWith(".cer") || lower.endsWith(".pem")
+        val isKey = "PRIVATE KEY" in text || lower.endsWith(".key")
+        if (!isCert && !isKey) return null
+        // Validate before writing so a wrong file never breaks the pair.
+        val ok = runCatching {
+            if (isCert && "BEGIN CERTIFICATE" in text) {
+                CertificateFactory.getInstance("X.509")
+                    .generateCertificate(ByteArrayInputStream(text.encodeToByteArray()))
+            }
+            if (isKey && "PRIVATE KEY" in text) parsePrivateKey(text)
+            true
+        }.getOrDefault(false)
+        if (!ok) return null
+        val target = if (isCert) certFile(context) else keyFile(context)
+        writeAtomically(target, text)
+        leafContexts.clear()
+        migrateLegacy(context)
+        Log.i(TAG, "imported CA file $name -> ${target.name} (auto-saved in assets)")
+        return target.name
     }
 
     /** Existing pair, generating one first when absent (relay start). */
@@ -317,7 +377,7 @@ object MitmCa {
         for (algorithm in listOf("RSA", "EC")) {
             runCatching { return KeyFactory.getInstance(algorithm).generatePrivate(spec) }
         }
-        throw IllegalArgumentException("mycert.key is not a PKCS#8 RSA/EC key")
+        throw IllegalArgumentException("zed-mitm-ca.key is not a PKCS#8 RSA/EC key")
     }
 
     private fun writeAtomically(target: File, text: String) {

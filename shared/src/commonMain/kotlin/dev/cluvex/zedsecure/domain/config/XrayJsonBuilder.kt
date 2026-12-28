@@ -1658,7 +1658,17 @@ object XrayJsonBuilder {
 
         options: BuildOptions = BuildOptions(),
     ): String {
-        val root = ImportedListeners.xray(leanJson.parseToJsonElement(Jsonc.strip(rawJson)) as JsonObject)
+        // MITM raw configs (patterniha/PattNG) reference mycert.crt/
+        // mycert.key; our asset pair is zed-mitm-ca.crt/.key.
+        val renamedRaw = rawJson
+            .replace(MitmDomainFronting.LEGACY_CERT_FILE, MitmDomainFronting.CERT_FILE)
+            .replace(MitmDomainFronting.LEGACY_KEY_FILE, MitmDomainFronting.KEY_FILE)
+        if (renamedRaw != rawJson) {
+            dev.cluvex.zedsecure.core.LogBus.append(
+                "I/MITM: stage=ca-files rewritten mycert.* -> zed-mitm-ca.* in raw config",
+            )
+        }
+        val root = ImportedListeners.xray(leanJson.parseToJsonElement(Jsonc.strip(renamedRaw)) as JsonObject)
 
         // ADULT BLOCK (absolute, no toggle): a raw config keeps its own
         // routing/outbounds, but never around the block. We prepend the

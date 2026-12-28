@@ -42,7 +42,7 @@ interface Platform {
     fun saveFile(name: String, mime: String, bytes: ByteArray) {}
 
     /**
-     * Personal MITM CA (mycert.crt/mycert.key) for MITM-DomainFronting
+     * Personal MITM CA (zed-mitm-ca.crt/zed-mitm-ca.key) for MITM-DomainFronting
      * and the Apps Script fetch relay. Platforms without an asset dir
      * the core reads report [MitmCaInfo.supported] = false.
      */
@@ -51,8 +51,23 @@ interface Platform {
     /** Generates the CA when absent; [force] replaces an existing pair. */
     fun generateMitmCa(force: Boolean): MitmCaInfo = mitmCaInfo()
 
-    /** mycert.crt PEM bytes for share/export (never the private key). */
+    /** zed-mitm-ca.crt PEM bytes for share/export (never the private key). */
     fun mitmCaCertPem(): ByteArray? = null
+
+    /** Generate CA if absent and open the Android CA installer (one tap). */
+    fun installMitmCertificate(): Boolean = false
+
+    /**
+     * Import a .crt/.key file into the asset dir, auto-saved as
+     * zed-mitm-ca.crt/.key (no save picker). Returns canonical name.
+     */
+    fun importMitmCaFile(name: String, bytes: ByteArray): String? = null
+
+    /** Resolve host to an IPv4 (mhrv-rs Auto-detect google_ip); blocking. */
+    fun resolveIpv4(host: String): String? = null
+
+    /** TLS handshake to googleIp:443 with SNI; ms or -1. Blocking. */
+    fun testSni(googleIp: String, sni: String): Long = -1
 
     fun liveStats(): LiveStats = LiveStats()
 

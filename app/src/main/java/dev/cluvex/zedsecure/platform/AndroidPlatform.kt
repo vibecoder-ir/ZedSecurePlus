@@ -308,6 +308,56 @@ class AndroidPlatform(
     override fun mitmCaCertPem(): ByteArray? =
         dev.cluvex.zedsecure.core.MitmCa.load(context)?.certPem?.encodeToByteArray()
 
+    override fun installMitmCertificate(): Boolean {
+        if (!mitmCaInfo().present) generateMitmCa(force = false)
+        val material = dev.cluvex.zedsecure.core.MitmCa.load(context) ?: return false
+        // One tap: Android credential installer with the CA cert.
+        val install = android.security.KeyChain.createInstallIntent().apply {
+            putExtra(android.security.KeyChain.EXTRA_CERTIFICATE, material.cert.encoded)
+            putExtra(
+                android.security.KeyChain.EXTRA_NAME,
+                dev.cluvex.zedsecure.domain.config.MitmDomainFronting.CERT_FILE,
+            )
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching { context.startActivity(install); true }.getOrElse {
+            runCatching {
+                context.startActivity(
+                    Intent(AndroidSettings.ACTION_SECURITY_SETTINGS)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    override fun importMitmCaFile(name: String, bytes: ByteArray): String? =
+        dev.cluvex.zedsecure.core.MitmCa.importFile(context, name, bytes)
+
+    override fun resolveIpv4(host: String): String? = runCatching {
+        java.net.InetAddress.getAllByName(host)
+            .firstOrNull { it is java.net.Inet4Address }?.hostAddress
+    }.getOrNull()
+
+    override fun testSni(googleIp: String, sni: String): Long {
+        val started = System.currentTimeMillis()
+        return runCatching {
+            val raw = java.net.Socket()
+            raw.connect(java.net.InetSocketAddress(googleIp, 443), 8_000)
+            val tls = (javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory)
+                .createSocket(raw, sni, 443, true) as javax.net.ssl.SSLSocket
+            tls.useClientMode = true
+            tls.sslParameters = tls.sslParameters.apply {
+                endpointIdentificationAlgorithm = "HTTPS"
+                serverNames = listOf(javax.net.ssl.SNIHostName(sni))
+            }
+            tls.soTimeout = 8_000
+            tls.startHandshake()
+            runCatching { tls.close() }
+            System.currentTimeMillis() - started
+        }.getOrDefault(-1L)
+    }
+
     private val scanner by lazy {
         dev.cluvex.zedsecure.scan.NativeScanBackend.create(
             load = { System.loadLibrary("zedscan") },
