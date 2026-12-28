@@ -141,6 +141,8 @@ private fun sourceName(source: LogSource): String = when (source) {
     LogSource.SniSpoof -> "SNI-Spoof"
     LogSource.Aether -> "Aether"
     LogSource.Tun -> "TUN"
+    LogSource.Mhr -> "MHR"
+    LogSource.Mitm -> "MITM"
     LogSource.App -> stringResource(Res.string.logs_source_app)
 }
 
@@ -158,6 +160,8 @@ private fun sourceColor(source: LogSource, dark: Boolean): Color = when (source)
     LogSource.SniSpoof -> if (dark) Color(0xFFFF375F) else Color(0xFFD70040)
     LogSource.Aether -> if (dark) Color(0xFFF6821F) else Color(0xFFD46A0C)
     LogSource.Tun -> if (dark) Color(0xFFB78A66) else Color(0xFF8B6748)
+    LogSource.Mhr -> if (dark) Color(0xFF64D2FF) else Color(0xFF0A84FF)
+    LogSource.Mitm -> if (dark) Color(0xFFFF6482) else Color(0xFFD70040)
     LogSource.App -> if (dark) Color(0xFF98989D) else Color(0xFF6E6E73)
 }
 
