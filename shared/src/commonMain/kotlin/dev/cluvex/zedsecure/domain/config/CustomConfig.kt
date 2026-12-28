@@ -62,6 +62,41 @@ object CustomConfig {
 
     private val SERVERLESS_PROTOCOLS = setOf("freedom", "direct", "blackhole", "block", "dns", "loopback")
 
+    /**
+     * MITM-DomainFronting / serverless-like raw config: no real
+     * external proxy outbound — only freedom/direct/dns/blackhole/
+     * loopback plus socks/http outbounds dialing 127.0.0.1 (the
+     * config's own MITM inbounds, e.g. 10808/11666/11777). Family
+     * DoH forced into such a config dials direct and dies EOF
+     * (A54 log: maskedEgress=null familyDnsOut=zed-family-dns-out),
+     * so it must keep its own DNS exactly like Serverless.
+     */
+    fun isMitmOrServerless(rawJson: String): Boolean {
+        if (isServerless(rawJson)) return true
+        val obj = runCatching { json.parseToJsonElement(Jsonc.strip(rawJson)) }.getOrNull() as? JsonObject ?: return false
+        val outbounds = (obj["outbounds"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
+        if (outbounds.isEmpty()) return false
+        var hasFreedom = false
+        for (ob in outbounds) {
+            val proto = runCatching { ob["protocol"]?.jsonPrimitive?.content?.lowercase() }.getOrNull() ?: return false
+            when (proto) {
+                in SERVERLESS_PROTOCOLS -> if (proto == "freedom" || proto == "direct") hasFreedom = true
+                "socks", "http" -> {
+                    val servers = ((ob["settings"] as? JsonObject)?.get("servers") as? JsonArray)
+                        ?.mapNotNull { it as? JsonObject }.orEmpty()
+                    val addrs = servers.mapNotNull {
+                        runCatching { it["address"]?.jsonPrimitive?.content }.getOrNull()
+                    } + listOfNotNull(runCatching {
+                        (ob["settings"] as? JsonObject)?.get("address")?.jsonPrimitive?.content
+                    }.getOrNull())
+                    if (addrs.isEmpty() || addrs.any { it !in setOf("127.0.0.1", "localhost", "::1") }) return false
+                }
+                else -> return false
+            }
+        }
+        return hasFreedom
+    }
+
     fun isServerless(rawJson: String): Boolean {
         val obj = runCatching { json.parseToJsonElement(Jsonc.strip(rawJson)) }.getOrNull() as? JsonObject ?: return false
         val protocols = (obj["outbounds"] as? JsonArray)?.mapNotNull { ob ->

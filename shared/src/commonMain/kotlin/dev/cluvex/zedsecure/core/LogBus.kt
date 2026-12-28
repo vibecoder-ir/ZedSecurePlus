@@ -7,7 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
-enum class LogSource { Xray, SingBox, Tor, Psiphon, Lantern, DnsTunnel, MasterDns, Ssh, OpenConnect, Ikev2, SniSpoof, Aether, Tun, App }
+enum class LogSource { Xray, SingBox, Tor, Psiphon, Lantern, DnsTunnel, MasterDns, Ssh, OpenConnect, Ikev2, SniSpoof, Aether, Tun, Mhr, Mitm, App }
 
 data class LogEntry(val time: Long, val source: LogSource, val level: Char, val text: String)
 
@@ -48,6 +48,8 @@ object LogBus {
         "SniSpoof" -> LogSource.SniSpoof
         "Aether", "AetherController", "aether" -> LogSource.Aether
         "HevTunCore", "ZepTunCore", "tun" -> LogSource.Tun
+        "MHR", "AppsScript", "MasterHttpRelay" -> LogSource.Mhr
+        "MITM", "MitmCa", "MitmDomainFronting" -> LogSource.Mitm
         else -> LogSource.App
     }
 
@@ -83,7 +85,7 @@ object LogBus {
                 // App/error entries ahead of the tail.
                 val tail = merged.subList(merged.size - CAPACITY, merged.size)
                 val protected = merged.dropLast(CAPACITY)
-                    .filter { it.source == LogSource.App || it.level == 'E' }
+                    .filter { it.source == LogSource.App || it.source == LogSource.Mhr || it.source == LogSource.Mitm || it.level == 'E' }
                     .takeLast(500)
                 protected + tail
             } else merged

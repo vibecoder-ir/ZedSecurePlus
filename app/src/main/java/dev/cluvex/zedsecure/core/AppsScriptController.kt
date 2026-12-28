@@ -81,7 +81,9 @@ class AppsScriptController(
     fun start(profile: AppsScriptProfile, socksPort: Int, httpPort: Int): Boolean {
         stop()
         val clean = profile.normalized()
+        Log.i("MHR", "stage=start kind=${clean.kind} mode=${clean.mode} front=${clean.frontDomain} socks=127.0.0.1:$socksPort http=127.0.0.1:$httpPort valid=${clean.isValid}")
         if (!clean.isValid) {
+            Log.e("MHR", "stage=config FAILED: no usable deployment id / auth key — check deployment URL/ID and AUTH_KEY")
             onStopped("Apps Script profile has no usable deployment id / auth key")
             return false
         }
@@ -113,8 +115,8 @@ class AppsScriptController(
                         .put("t", JSONObject().put("op", "ping")).toString(),
                     timeoutMs = 30_000,
                 )
-                Log.i(TAG, "relay ping: ${reply.take(120)}")
-            }.onFailure { Log.w(TAG, "relay ping failed: ${it.message}") }
+                Log.i("MHR", "stage=ping ok replyBytes=${reply.length}")
+            }.onFailure { Log.e("MHR", "stage=ping FAILED: ${it.message}") }
         }
         return true
     }
@@ -134,7 +136,7 @@ class AppsScriptController(
             clients.forEach { runCatching { it.close() } }
             clients.clear()
         }
-        Log.i(TAG, "stopped")
+        Log.i("MHR", "stage=stop stopped")
     }
 
     fun shutdown() {
@@ -301,6 +303,14 @@ class AppsScriptController(
         reply: (Boolean) -> Unit,
     ) {
         val clean = profile ?: run { reply(false); return }
+        Log.i("MHR", "stage=connect target=$host:$port mode=${clean.mode}")
+        if (port == 853) {
+            // Private DNS (DoT) cannot ride the fetch relay and must
+            // never be sent to family/853: refuse fast so Android
+            // falls back to plain DNS through the TUN dns-module.
+            Log.w("MHR", "stage=dns refusing DoT $host:853 (fetch relay is HTTP-only; use plain DNS, not family/853)")
+            reply(false); return
+        }
         val wantTunnel = clean.mode == AppsScriptProfile.MODE_TUNNEL ||
             (clean.mode == AppsScriptProfile.MODE_AUTO && tunnelUnavailable == null)
         if (wantTunnel) {
@@ -312,16 +322,17 @@ class AppsScriptController(
             }
             val reason = session.exceptionOrNull()?.message ?: "tunnel open failed"
             if (clean.mode == AppsScriptProfile.MODE_TUNNEL) {
-                Log.w(TAG, "tunnel to $host:$port failed (mode=tunnel, no fallback): $reason")
+                Log.e("MHR", "stage=tunnel-open FAILED target=$host:$port reason=$reason")
                 reply(false)
                 return
             }
             tunnelUnavailable = reason
-            Log.w(TAG, "tunnel unavailable ($reason); falling back to HTTP fetch relay (MITM) for this session")
+            Log.w("MHR", "stage=tunnel-open unavailable reason=$reason; falling back to fetch/MITM")
+            Log.i("MITM", "stage=fetch-fallback target=$host:$port")
         }
         // Fetch mode only speaks HTTP(S).
         if (port != 80 && port != 443) {
-            Log.w(TAG, "refusing $host:$port — fetch relay carries HTTP(S) only; use a Zyrln exit for raw TCP")
+            Log.w("MHR", "stage=connect refused target=$host:$port reason=fetch-http-only")
             reply(false)
             return
         }
@@ -329,7 +340,7 @@ class AppsScriptController(
         if (port == 443) {
             val sslContext = MitmCa.serverContext(context, host)
             if (sslContext == null) {
-                Log.w(TAG, "no MITM CA for $host; cannot terminate TLS for fetch relay")
+                Log.e("MITM", "stage=ca FAILED target=$host reason=no-personal-ca hint=generate CA in MITM sheet, export mycert.crt, install as Android CA certificate")
                 return
             }
             val tls = sslContext.socketFactory.createSocket(client, host, port, true) as SSLSocket
@@ -337,7 +348,7 @@ class AppsScriptController(
             tls.soTimeout = HANDSHAKE_TIMEOUT_MS
             runCatching { tls.startHandshake() }
                 .onFailure {
-                    Log.w(TAG, "MITM TLS handshake with client for $host failed (CA not trusted?): ${it.message}")
+                    Log.e("MITM", "stage=tls-handshake FAILED target=$host reason=${it.message} hint=CA not trusted by this app/browser — install mycert.crt as Android CA certificate (Settings > Security > Install from device storage > CA certificate); apps with pinning will still fail")
                     return
                 }
             tls.soTimeout = 0
@@ -392,7 +403,7 @@ class AppsScriptController(
             }
             val response = runCatching { fetch(method, target, headers, body) }
                 .getOrElse {
-                    Log.w(TAG, "fetch $method $target failed: ${it.message}")
+                    Log.e("MHR", "stage=fetch FAILED method=$method target=$target reason=${it.message}")
                     writeSimpleResponse(output, 502, "Apps Script relay failed: ${it.message}")
                     return
                 }
@@ -562,6 +573,7 @@ class AppsScriptController(
     private fun roundTrip(payload: String, timeoutMs: Int): String {
         val clean = profile ?: throw IOException("relay stopped")
         val exec = URI(clean.execUrl)
+        Log.i("MHR", "stage=relay-post front=${clean.frontDomain} host=${exec.host} timeoutMs=$timeoutMs")
         val first = frontedRequest(
             method = "POST",
             pathAndQuery = exec.rawPath + (exec.rawQuery?.let { "?$it" } ?: ""),
@@ -570,6 +582,7 @@ class AppsScriptController(
             timeoutMs = timeoutMs,
         )
         val (status, headers, body) = first
+        Log.i("MHR", "stage=relay-post status=$status bytes=${body.size}")
         if (status in REDIRECT_STATUSES) {
             val location = headers.firstOrNull { it.first.equals("location", true) }?.second
                 ?: throw IOException("relay redirect without Location (HTTP $status)")
@@ -605,9 +618,16 @@ class AppsScriptController(
     private fun parseRelayJson(raw: String): JSONObject {
         val trimmed = raw.trim()
         if (trimmed.startsWith("<")) {
+            val fa = trimmed.contains("دسترسی") || trimmed.contains("مجوز") || trimmed.contains("ورود")
+            Log.e(
+                "MHR",
+                "stage=relay-response FAILED reason=html-not-json faPage=$fa " +
+                    "hint=deployment access is not public or quota/login page: redeploy Apps Script with access=Anyone, new version, then update URL/key",
+            )
             throw IOException(
-                "Apps Script returned HTML instead of JSON (deployment access/quota?): " +
-                    trimmed.replace(Regex("\\s+"), " ").take(200),
+                "Apps Script returned HTML instead of JSON — deployment access is not Anyone, or quota/login page. " +
+                    "Redeploy with access=Anyone (new version) and update the URL/key. " +
+                    "دسترسی دیپلوی روی Anyone نیست یا سهمیه/صفحه ورود است؛ دوباره با دسترسی Anyone منتشر کن.",
             )
         }
         return try {

@@ -2549,4 +2549,5 @@
     <string name="domain_kill_ips">Blocked IPs / CIDRs (one per line)</string>
     <string name="pq_tls">Post-quantum TLS preference</string>
     <string name="pq_tls_sum">Prefer X25519MLKEM768 (ML-KEM) in TLS/Reality, keeping classical curves as fallback; servers without it negotiate classical as usual. Off by default so existing configs connect exactly as before — turn it on only if your core/server support it, an old core may refuse the config. VLESS ML-KEM encryption is never invented: it only works when the config itself carries the server key.</string>
+    <string name="apps_script_deploy_warning">Deployment must be public: in Apps Script Deploy, access must be Anyone, and publish a NEW version after every change. If the log says html-not-json, the deployment asks for login or quota is exhausted. Fetch/MITM mode also needs your personal CA installed (below).</string>
 </resources>

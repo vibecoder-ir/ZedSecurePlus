@@ -1637,7 +1637,11 @@ class ZedVpnService : VpnService() {
         val port = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.GEPH)
         val httpPort = LocalPortPicker.pick(LocalPorts.GEPH_HTTP, setOf(port))
         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val ok = controller.start(profile, port, httpPort) && controller.awaitReady()
+            LogBus.append("I/MHR: stage=engine-start kind=${profile.kind} mode=${profile.mode} socksPort=$port httpPort=$httpPort")
+            val started = controller.start(profile, port, httpPort)
+            LogBus.append("I/MHR: stage=engine-started ok=$started; stage=readiness probing real traffic")
+            val ok = started && controller.awaitReady()
+            LogBus.append("I/MHR: stage=readiness ok=$ok")
             if ((if (outer) outerGeph else geph) !== controller) return@launch
             if (ok) {
                 onReady(port)
@@ -1787,7 +1791,7 @@ class ZedVpnService : VpnService() {
         startAppsScriptEngine(outer = false, configJson = configJson) { port ->
             // TCP only (tunnel ops / HTTP fetch): the routing front
             // blocks UDP instead of leaking it around Google.
-            LogBus.append("I/AppsScript: TCP only, UDP is blocked by the routing front")
+            LogBus.append("I/MHR: stage=bridge socksPort=$port tcp-only udp=blocked dns=plain-via-front (no family/853)")
             bridgeEngine(descriptor, port, tunMtu, udp = false)
         }
     }
@@ -1818,7 +1822,7 @@ class ZedVpnService : VpnService() {
             context = this,
             protectSocket = { socket -> runCatching { protect(socket) }.getOrDefault(false) },
             onStopped = { reason ->
-                if (reason != null) LogBus.append("W/AppsScript: $reason")
+                if (reason != null) LogBus.append("E/MHR: stage=engine stopped reason=$reason")
             },
         )
         if (outer) outerAppsScript = controller else appsScript = controller

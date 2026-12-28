@@ -1695,7 +1695,12 @@ object XrayJsonBuilder {
                     else -> false
                 }
             } == true
-        val serverless = runCatching { CustomConfig.isServerless(rawJson) }.getOrDefault(false)
+        val serverless = runCatching { CustomConfig.isMitmOrServerless(rawJson) }.getOrDefault(false)
+        if (serverless && !forSpeedtest) {
+            dev.cluvex.zedsecure.core.LogBus.append(
+                "I/MITM: stage=dns own-dns-kept family-doh=off dot853=off (serverless/MITM raw config)",
+            )
+        }
         val maskedEgressTag: String? = null
         val familyDnsOutTag: String? = null
         // Serverless: never prepend a dns-module rule (own rule, or

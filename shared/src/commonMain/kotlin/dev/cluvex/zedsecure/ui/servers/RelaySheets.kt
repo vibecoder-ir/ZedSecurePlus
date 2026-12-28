@@ -138,6 +138,18 @@ fun AppsScriptSheet(
                 onSelect = { mode = it },
             )
             Text(
+                stringResource(Res.string.apps_script_deploy_warning),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+            if (kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY || mode != AppsScriptProfile.MODE_TUNNEL) {
+                Text(
+                    stringResource(Res.string.mitm_install_steps),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(
                 stringResource(Res.string.apps_script_mode_note),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
