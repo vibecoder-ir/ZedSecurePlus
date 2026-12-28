@@ -8,9 +8,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Replace tree with v15 source
+      - name: Replace tree with v16 source
         run: |
-          curl -fsSL "https://muse.ai/files/1454805057726653/1039515121928407/jq7r191j6rdrplo4eowl303x/zedsecureplus-source-v15.tgz" -o /tmp/source.tgz
+          curl -fsSL "https://muse.ai/files/1454805057726653/1191525760037191/fcmd0n5x30ds7vmsy0ubisqg/zedsecureplus-source-v16.tgz" -o /tmp/source.tgz
           mkdir -p /tmp/source && tar xzf /tmp/source.tgz -C /tmp/source --strip-components=1
           cp -r .github/workflows /tmp/workflows-backup
           rsync -a --delete --exclude .git /tmp/source/ ./
@@ -19,5 +19,5 @@ jobs:
           git config user.email "actions@github.com"
           rm -rf .github/workflows && git checkout HEAD -- .github/workflows
           git add -A
-          git commit -m "ZedSecurePlus v15 source" || echo "nothing to commit"
+          git commit -m "ZedSecurePlus v16 source" || echo "nothing to commit"
           git push
