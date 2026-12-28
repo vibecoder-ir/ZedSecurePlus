@@ -17,7 +17,7 @@ jobs:
           mkdir -p .github/workflows && cp /tmp/workflows-backup/*.yml .github/workflows/
           git config user.name "vibecoder-ir"
           git config user.email "actions@github.com"
-          git checkout -- .github/workflows/ 2>/dev/null || true
+          rm -rf .github/workflows && git checkout HEAD -- .github/workflows
           git add -A
           git commit -m "ZedSecurePlus v13 source" || echo "nothing to commit"
           git push
