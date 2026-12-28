@@ -214,14 +214,6 @@ jobs:
 
       - uses: actions/checkout@v4
 
-      - name: Apply PattNG patch
-        # NOTE: plus-patch.tgz URL expires 2026-12-29 (same Muse storage).
-        run: |
-          curl -fsSL "https://muse.ai/files/1454805057726653/1400756885368165/re3g9sgizqocqm69889ebvki/plus-patch-v12.2.tgz" -o /tmp/plus-patch.tgz
-          tar xzf /tmp/plus-patch.tgz -C /tmp
-          git apply /tmp/plus.patch
-          cp -r /tmp/dialer app/src/main/java/dev/cluvex/zedsecure/core/
-          git status --short
 
       - uses: actions/setup-java@v4
         with:
