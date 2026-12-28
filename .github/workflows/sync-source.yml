@@ -15,15 +15,9 @@ jobs:
           cp -r .github/workflows /tmp/workflows-backup
           rsync -a --delete --exclude .git /tmp/source/ ./
           mkdir -p .github/workflows && cp /tmp/workflows-backup/*.yml .github/workflows/
-          python3 - <<'PY'
-          import re
-          p='.github/workflows/merged-core.yml'
-          s=open(p).read()
-          s=re.sub(r"      - name: Apply PattNG patch\n(?:.*\n)*?          git status --short\n", "", s, count=1)
-          open(p,'w').write(s)
-          PY
           git config user.name "vibecoder-ir"
           git config user.email "actions@github.com"
+          git checkout -- .github/workflows/ 2>/dev/null || true
           git add -A
           git commit -m "ZedSecurePlus v12.2 source" || echo "nothing to commit"
           git push
