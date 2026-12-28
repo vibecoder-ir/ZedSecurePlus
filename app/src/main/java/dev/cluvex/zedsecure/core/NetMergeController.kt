@@ -477,7 +477,7 @@ object NetMergeController {
                 if (done.compareAndSet(false, true)) closeBoth()
             }
         }
-        val closeBoth = {
+        val closeBoth: () -> Unit = {
             runCatching { client.shutdownInput() }
             runCatching { upstream.shutdownInput() }
             runCatching { client.close() }
