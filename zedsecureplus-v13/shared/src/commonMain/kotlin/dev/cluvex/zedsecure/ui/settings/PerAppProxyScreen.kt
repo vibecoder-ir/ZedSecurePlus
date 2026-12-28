@@ -200,7 +200,7 @@ fun PerAppProxyScreen(
                         Text(
                             stringResource(
                                 Res.string.per_app_lane_state,
-                                "$profileId · ${state.name.lowercase()}",
+                                "${serverTargets.firstOrNull { it.id == profileId }?.name ?: profileId.take(8)} · ${state.name.lowercase()}",
                             ),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary,

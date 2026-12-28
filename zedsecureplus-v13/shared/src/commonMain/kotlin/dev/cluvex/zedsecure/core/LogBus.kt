@@ -12,7 +12,7 @@ enum class LogSource { Xray, SingBox, Tor, Psiphon, Lantern, DnsTunnel, MasterDn
 data class LogEntry(val time: Long, val source: LogSource, val level: Char, val text: String)
 
 object LogBus {
-    private const val CAPACITY = 3_000
+    private const val CAPACITY = 6_000
 
     private const val SLACK = 256
 
@@ -74,7 +74,19 @@ object LogBus {
             } else {
                 merge(prev, incoming)
             }
-            if (merged.size > CAPACITY + SLACK) merged.subList(merged.size - CAPACITY, merged.size) else merged
+            if (merged.size > CAPACITY + SLACK) {
+                // Core debug floods (sing-box DEBUG per connection)
+                // must never evict the App/start lines that explain
+                // WHY a start failed: v12 phone logs were 3110
+                // SingBox lines and zero App lines, so a Serverless
+                // failure left no evidence at all. Keep the newest
+                // App/error entries ahead of the tail.
+                val tail = merged.subList(merged.size - CAPACITY, merged.size)
+                val protected = merged.dropLast(CAPACITY)
+                    .filter { it.source == LogSource.App || it.level == 'E' }
+                    .takeLast(500)
+                protected + tail
+            } else merged
         }
     }
 

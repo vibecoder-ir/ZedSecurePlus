@@ -1690,16 +1690,38 @@ object XrayJsonBuilder {
                 }
             } == true
         val serverless = runCatching { CustomConfig.isServerless(rawJson) }.getOrDefault(false)
-        // Serverless without its own DNS rule: family DoH goes via a
-        // dedicated plain freedom (AsIs, never resolves through the
-        // DNS module it serves; app UID is outside the TUN). Routing
-        // it via the masked freedom kills it — that egress only
-        // passes its whitelisted SNIs.
-        val familyDnsOutTag = if (serverless && !ownDnsRule) {
+        // Serverless without its own DNS rule: family DoH must ride
+        // the config's masked freedom (finalmask fragment/noise hides
+        // the family.cloudflare-dns.com SNI from DPI), exactly like
+        // every other TLS flow in the config and like upstream, where
+        // the config's own DNS servers egressed via that outbound.
+        // v12 detoured it via a dedicated PLAIN freedom instead: the
+        // SNI and the 1.1.1.3 destination were fully visible direct,
+        // DPI killed the DoH dial, the DNS module never answered and
+        // Serverless looked connected-but-dead (v12 phone log: no
+        // DNS answers on the Serverless main). Only a serverless
+        // config with NO masked egress falls back to the plain
+        // AsIs freedom (never resolves through the module it serves).
+        fun maskedTcp(o: JsonObject): Boolean =
+            (((o["streamSettings"] as? JsonObject)?.get("finalmask") as? JsonObject)
+                ?.get("tcp") as? JsonArray)?.isNotEmpty() == true
+        val maskedEgressTag = if (serverless) {
+            val direct = rawOutbounds.filter { protocolOf(it) in DIRECT_PROTOCOLS }
+            val routed = (root["routing"] as? JsonObject)?.let(::tlsRouteTag)
+                ?.let { routeTag -> direct.firstOrNull { tagOf(it) == routeTag && maskedTcp(it) } }
+            (routed ?: direct.firstOrNull { maskedTcp(it) })?.let(::tagOf)
+        } else null
+        val familyDnsOutTag = if (serverless && !ownDnsRule && maskedEgressTag == null) {
             if (rawOutbounds.any { tagOf(it) == "zed-family-dns-out" }) "zed-family-dns-out-2"
             else "zed-family-dns-out"
         } else null
-        val dnsProxyTag = if (ownDnsRule) null else familyDnsOutTag
+        // Masked egress wins even over the config's own DNS rule: that
+        // rule was written for the config's original resolver, and if
+        // it points at a plain direct freedom the forced family DoH
+        // dies visible-SNI exactly as in v12. The prepended
+        // dns-module rule sits ahead of the config's own rules.
+        val dnsProxyTag = maskedEgressTag
+            ?: (if (ownDnsRule) null else familyDnsOutTag)
             ?: rawOutbounds.firstOrNull {
                 tagOf(it) == "proxy" && protocolOf(it) !in DEAD_END_PROTOCOLS
             }?.let(::tagOf) ?: rawOutbounds.firstOrNull {
@@ -1766,7 +1788,7 @@ object XrayJsonBuilder {
             // a raw/Serverless start dies.
             dev.cluvex.zedsecure.core.LogBus.append(
                 "I/RawMain: serverless=$serverless ownDnsRule=$ownDnsRule dnsTag=$dnsTag " +
-                    "dnsProxyTag=$dnsProxyTag familyDnsOut=$familyDnsOutTag lanes=${laneInbounds.size} " +
+                    "dnsProxyTag=$dnsProxyTag maskedEgress=$maskedEgressTag familyDnsOut=$familyDnsOutTag lanes=${laneInbounds.size} " +
                     "outbounds=" + rawOutbounds.joinToString(",") { "${tagOf(it)}:${protocolOf(it)}" } +
                     " rules=" + ((root["routing"] as? JsonObject)?.get("rules") as? JsonArray)?.size +
                     " geoReady=$geoAssetsAvailable adultGeosite=$adultGeosite",

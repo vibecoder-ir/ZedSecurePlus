@@ -1213,11 +1213,14 @@ class ZedVpnService : VpnService() {
             return
         }
         val socksPort = freePairFor(preferredPort)
+        LogBus.append("I/XrayMain: starting core kind=$kind lanes=${perAppLanes.size} bytes=${configJson.length}")
         if (!XrayController.start(ported(configJson, socksPort))) {
+            LogBus.append("E/XrayMain: core start FAILED kind=$kind: ${XrayController.lastError?.take(300)}")
             VpnManager.onError(coreStartError())
             stopEverything()
             return
         }
+        LogBus.append("I/XrayMain: core started kind=$kind socksPort=$socksPort")
         onXrayStarted()
 
         if (!bridge(descriptor, socksPort, tunMtu, pipeline = true)) return
@@ -1232,9 +1235,12 @@ class ZedVpnService : VpnService() {
         descriptor: ParcelFileDescriptor? = null,
     ) {
         val socksPort = freePairFor(preferredPort)
+        LogBus.append("I/XrayMain: starting core with per-app front kind=$kind lanes=${perAppLanes.size} bytes=${configJson.length}")
         if (!XrayController.start(ported(configJson, socksPort))) {
+            LogBus.append("E/XrayMain: core start FAILED kind=$kind: ${XrayController.lastError?.take(300)}")
             VpnManager.onError(coreStartError()); stopEverything(); return
         }
+        LogBus.append("I/XrayMain: core started kind=$kind socksPort=$socksPort")
         onXrayStarted()
         VpnManager.setActiveKind(kind)
         advance(VpnNotifications.Stage.Engine)

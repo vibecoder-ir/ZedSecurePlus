@@ -192,6 +192,10 @@ class StartPlanner(context: Context) {
             // them, and any app could dial another app's config.
             activeLanes = emptyList()
         }
+        LogBus.append(
+            "I/Start: planning kind=$kind serverless=${profile.isServerless} " +
+                "custom=${profile.isCustom} lanes=${activeLanes.size} proxyOnly=$proxyOnly",
+        )
         val configJson = try {
             when {
                 aetherChain != null -> buildCrossChainWrapper(aetherChain.inner, aetherChain.outer)
@@ -199,8 +203,16 @@ class StartPlanner(context: Context) {
                 else -> engineConfigOf(profile, resolveServers = kind == VpnManager.KIND_XRAY)
             }
         } catch (e: Exception) {
+            LogBus.append(
+                "E/Start: config build failed kind=$kind serverless=${profile.isServerless}: " +
+                    "${e.javaClass.simpleName}: ${e.message?.take(300)}",
+            )
             return Plan.Failure(messageFor(e))
         }
+        LogBus.append(
+            "I/Start: config built kind=$kind serverless=${profile.isServerless} " +
+                "bytes=${configJson.length} lanes=${activeLanes.size}",
+        )
         val laneEngineList = if (proxyOnly || activeLanes.isEmpty()) emptyList()
             else try {
                 laneEngines()
