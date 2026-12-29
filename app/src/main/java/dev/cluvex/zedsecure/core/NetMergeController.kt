@@ -267,6 +267,7 @@ object NetMergeController {
      *  a validated one counts as unknown (floor/minimum share),
      *  not at its theoretical link estimate. */
     private fun effectiveKbps(list: List<NetEntry>): List<Int> {
+        if (splitEvenly) return list.map { it.downKbps.coerceAtLeast(1) }
         val anyValidated = list.any { it.validated }
         return list.map { if (anyValidated && !it.validated) 0 else it.downKbps }
     }

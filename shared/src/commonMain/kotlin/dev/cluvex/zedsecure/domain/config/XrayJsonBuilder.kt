@@ -1206,7 +1206,7 @@ object XrayJsonBuilder {
                         )
                     }
                     if (localDnsActive(options)) options.appInbounds
-                        .filter { !it.blocked } // v26: serverless lane DNS must not go plain UDP/53 direct (DPI poison 10.10.34.36)
+                        .filter { !it.blocked && it.outboundTag !in serverlessLaneTags } // v27: serverless lane keeps own DNS, never main dns-out/DoH
                         .forEach { app ->
                             addJsonObject {
                                 put("type", "field")

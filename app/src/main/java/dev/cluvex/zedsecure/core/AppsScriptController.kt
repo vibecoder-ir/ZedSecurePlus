@@ -717,7 +717,7 @@ class AppsScriptController(
         val clean = profile ?: throw IOException("relay stopped")
         val payload = JSONObject()
             .put("k", clean.authKey)
-            .put("m", method)
+            .put("m", if (method == "HEAD") "GET" else method) // Apps Script fetch rejects HEAD
             .put("u", url)
             .put("r", true)
         if (headers.isNotEmpty()) payload.put("h", JSONObject(headers))
@@ -967,6 +967,9 @@ class AppsScriptController(
                 ?: throw RelayHttpException(status, "relay redirect without Location (HTTP $status)")
             // Relative Locations resolve against the current URL.
             val target = currentUri.resolve(location)
+            if (hop > 0 && target.host == exec.host) {
+                throw RelayHttpException(status, "relay redirect loop back to exec host (HTTP $status)")
+            }
             Log.i("MHR", "stage=relay-redirect hop=${hop + 1}/$MAX_REDIRECT_HOPS status=$status host=${target.host}")
             currentUri = target
             pathAndQuery = target.rawPath + (target.rawQuery?.let { "?$it" } ?: "")
@@ -1201,6 +1204,11 @@ class AppsScriptController(
                         "html=$html json=$json" + if (retryable) " retry=next-sni-then-ip" else "",
                 )
                 if (!retryable) return Triple(status, headers, responseBody)
+                if (hostHeader.contains("googleusercontent") && html) {
+                    // One-shot echo URL: retrying across SNIs consumes
+                    // it and Google 302s back to exec -> redirect loop.
+                    throw RelayHttpException(status, "relay echo returned HTML (HTTP $status), not retrying one-shot URL")
+                }
                 if (status == 403 && html && ++html403 >= 2) {
                     // Identical HTML 403 on 2+ SNIs: more SNIs will
                     // not change it. This throw used to sit inside

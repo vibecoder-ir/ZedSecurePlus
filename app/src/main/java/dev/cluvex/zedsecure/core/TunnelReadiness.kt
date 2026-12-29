@@ -52,7 +52,7 @@ object TunnelReadiness {
             if (!socks5Connect(out, input, host, port)) return@runCatching false
 
             out.write(
-                ("HEAD / HTTP/1.1\r\nHost: $host\r\nUser-Agent: ZedSecure\r\nConnection: close\r\n\r\n")
+                ("GET / HTTP/1.1\r\nHost: $host\r\nUser-Agent: ZedSecure\r\nConnection: close\r\n\r\n")
                     .toByteArray(),
             )
             out.flush()
