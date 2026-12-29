@@ -41,6 +41,12 @@ object LazyLanePolicy {
     enum class LaneReason {
         None, AppNotOpened, NoUsageAccess, Starting, StartFailed,
         StartTimeout, IdleStopped, ManualStop, Running, Eager,
+        // Lane alone degraded at plan time (same-engine clash with
+        // no separate instance, duplicate lane engine, deleted /
+        // unresolvable profile): blocked fail-closed, main and
+        // other lanes unaffected. Not retryable live — fix the
+        // assignment or main config, then reconnect.
+        Degraded,
     }
 
     /** A Starting lane whose engine callback never arrived (hung

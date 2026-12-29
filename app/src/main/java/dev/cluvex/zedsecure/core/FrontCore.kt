@@ -32,6 +32,10 @@ object FrontCore {
             return false
         }
         XrayController.init(context)
+        // MITM lane decrypt inbounds in a lane front reference
+        // mycert.* exactly like a MITM main; ensure the CA pair
+        // before this core loads them.
+        XrayController.ensureMitmCa(context, configJson)
         stopLocked()
         lastError = null
         val c = Libv2ray.newCoreController(object : CoreCallbackHandler {

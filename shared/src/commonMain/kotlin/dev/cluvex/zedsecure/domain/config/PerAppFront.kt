@@ -37,15 +37,49 @@ import kotlinx.serialization.json.putJsonObject
  * Only system-VPN-only mains (OpenConnect, system IKEv2 — no local
  * SOCKS to route the default lane through) cannot host lanes.
  *
- * DNS: deliberately no hijack-dns. DNS packets are ordinary flows, so the
- * package rule sends each app's DNS through its own config's Xray inbound,
- * where the existing localDns routing handles it. Hijacking in sing-box
- * would resolve every app's DNS through the default config (leak/mismatch).
+ * DNS: deliberately no hijack-dns, and no cloudflare-dns DoH in
+ * the front at all. DNS packets are ordinary flows, so the
+ * package rule sends each app's DNS through its own config's Xray
+ * inbound, where that config handles it (a Serverless lane keeps
+ * its own DNS through its lane outbound). Hijacking in sing-box —
+ * or the front's own DoH resolver detouring via the default lane —
+ * resolved through the default config and died EOF 1.1.1.1:443
+ * on a Serverless main/lane (leak/mismatch besides).
  */
 object PerAppFront {
 
-    /** One assigned profile: packages that use it + its Xray inbound port. */
-    data class Lane(val profileId: String, val packages: List<String>, val xrayPort: Int, val enginePort: Int = 0) {
+    /** One assigned profile: packages that use it + its Xray inbound port.
+     *  [serverless] = the lane profile is a Serverless/MITM raw
+     *  config, which keeps its own DNS like a Serverless main:
+     *  no DoH hijack may claim its apps' DNS (see build/merge).
+     *  [rawInjected] = link/custom-JSON lane with NO engine of its
+     *  own: it is registered eager and routed via the lane inbound
+     *  injected into the main/front Xray config at [xrayPort].
+     *  It must never be treated as an unregistered lazy engine
+     *  (A54 log: youtube/instagram flow for raw lanes b1492/8aa8
+     *  warned "no lazy engine registered" while the front routed
+     *  them at the lane SOCKS port) — registration + an injected-
+     *  inbound check before core start are what keep that port
+     *  from being dead. Engine lanes leave this false and are
+     *  registered/started as lazy/eager engines instead.
+     *  [degraded] = this lane alone could not run (same-engine
+     *  clash with no separate instance, duplicate lane engine, or
+     *  an unresolvable/deleted profile): its inbound is still
+     *  baked and routed to block, so its apps fail closed while
+     *  the main config and every other lane keep working. It
+     *  never kills the whole per-app plan and never falls back
+     *  to the main config. [degradedReason] is the log/status
+     *  reason (kind/reason only, no profile secrets). */
+    data class Lane(
+        val profileId: String,
+        val packages: List<String>,
+        val xrayPort: Int,
+        val enginePort: Int = 0,
+        val serverless: Boolean = false,
+        val rawInjected: Boolean = false,
+        val degraded: Boolean = false,
+        val degradedReason: String = "",
+    ) {
         val outboundTag: String get() = "app-$profileId"
         val inboundTag: String get() = "app-in-$profileId"
     }
@@ -88,11 +122,17 @@ object PerAppFront {
     /**
      * Group package->profileId assignments into lanes, each with its
      * deterministic [lanePort]. Profiles the caller could not resolve
-     * to a standard link / custom JSON must be filtered out before
-     * this call (same limit as ruleOutbounds) — and the caller must
-     * fail closed on any assignment it filtered, never drop it here.
+     * to a standard link / custom JSON are NOT filtered out: the
+     * caller marks them in [degradedReasons] so they stay as
+     * fail-closed blocked lanes (see [Lane.degraded]) instead of
+     * dropping the assignment or failing the whole plan.
      */
-    fun lanes(assignments: Map<String, String>): List<Lane> {
+    fun lanes(
+        assignments: Map<String, String>,
+        serverlessProfileIds: Set<String> = emptySet(),
+        rawInjectedProfileIds: Set<String> = emptySet(),
+        degradedReasons: Map<String, String> = emptyMap(),
+    ): List<Lane> {
         val taken = mutableSetOf<Int>()
         val takenEngine = mutableSetOf<Int>()
         return assignments.entries
@@ -105,7 +145,14 @@ object PerAppFront {
                 taken += port
                 val engine = enginePort(profileId, takenEngine)
                 takenEngine += engine
-                Lane(profileId, packages.sorted(), port, engine)
+                Lane(
+                    profileId, packages.sorted(), port, engine,
+                    serverless = profileId in serverlessProfileIds,
+                    rawInjected = profileId in rawInjectedProfileIds &&
+                        profileId !in degradedReasons,
+                    degraded = profileId in degradedReasons,
+                    degradedReason = degradedReasons[profileId].orEmpty(),
+                )
             }
     }
 
@@ -158,16 +205,28 @@ object PerAppFront {
         ipv6: Boolean = true,
         auth: LocalProxyAuth.Credentials? = LocalProxyAuth.current,
         mhr: MhrFront? = null,
+        // Raw MITM/Serverless main: its own plain DNS servers.
+        // They become the TUN DNS address and detour through the
+        // default route into the raw main's injected inbound,
+        // where its own port-53 rule handles them — no hijack,
+        // no substituted 1.1.1.1 (browser DNS died with lanes).
+        dnsServers: List<String> = emptyList(),
     ): String {
         val root = buildJsonObject {
             putJsonObject("log") { put("level", "info") }
             putJsonObject("dns") {
-                // Only sing-box's own resolution; app DNS flows are routed
-                // per package below, never hijacked. Forced to normal
-                // Cloudflare DoH, detouring through the default Xray
-                // lane like everything else.
+                // Only sing-box's own resolution; app DNS flows are
+                // routed per package below, never hijacked. Plain
+                // UDP DNS detouring through the default Xray lane —
+                // NOT cloudflare-dns DoH: that 1.1.1.1:443 dial
+                // died EOF through a Serverless main/lane, and the
+                // default config's own port-53 handling resolves
+                // plain DNS from there anyway.
                 putJsonArray("servers") {
-                    SingBoxConfigs.cloudflareDnsServers(detour = DEFAULT_TAG).forEach { add(it) }
+                    SingBoxConfigs.plainDnsServers(
+                        detour = DEFAULT_TAG,
+                        servers = dnsServers,
+                    ).forEach { add(it) }
                 }
                 put("final", AdultBlock.SINGBOX_DNS_TAG)
                 // IPv6 off: sing-box's own resolution must not hand
@@ -307,9 +366,13 @@ object PerAppFront {
      * rules into the main sing-box config. Lane rules go right after
      * the sniff/hijack-dns/package-guard prelude; guardForDevice then
      * inserts the adult reject ahead of them. DNS stays hijacked into
-     * the main config's Cloudflare resolver (lane apps do not get
-     * per-lane DNS on a sing-box main). Idempotent: existing lane
-     * outbounds/rules are replaced, never duplicated.
+     * the main config's Cloudflare resolver — UNLESS a lane is
+     * Serverless: then hijack-dns is stripped here and the caller
+     * starts the engine with hijackDns=false, so the Serverless
+     * lane's apps keep their own DNS through the lane (no
+     * cloudflare-dns DoH to die EOF 1.1.1.1:443), exactly like the
+     * per-app front. Idempotent: existing lane outbounds/rules are
+     * replaced, never duplicated.
      */
     fun mergeIntoSingBoxMain(
         json: String,
@@ -322,10 +385,14 @@ object PerAppFront {
         val outbounds = (root["outbounds"] as? JsonArray).orEmpty()
             .filterNot { (it as? JsonObject)?.string("tag") in laneTags }
         val route = root["route"] as? JsonObject
+        val serverlessLane = lanes.any { it.serverless }
         val rules = (route?.get("rules") as? JsonArray).orEmpty()
             .filterNot { rule ->
                 val o = rule as? JsonObject ?: return@filterNot false
-                o.string("outbound") in laneTags && o["package_name"] != null
+                // Serverless lane: no hijack-dns may survive, or
+                // its apps' DNS never reaches the lane.
+                (serverlessLane && o.string("action") == "hijack-dns") ||
+                    (o.string("outbound") in laneTags && o["package_name"] != null)
             }
         fun isPrelude(rule: JsonElement): Boolean {
             val o = rule as? JsonObject ?: return false

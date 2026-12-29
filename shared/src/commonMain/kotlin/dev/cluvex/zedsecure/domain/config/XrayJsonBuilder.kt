@@ -216,7 +216,16 @@ object XrayJsonBuilder {
         }
     }
 
-    data class AppInbound(val tag: String, val port: Int, val outboundTag: String)
+    /** [blocked] = degraded per-app lane: rule goes to the
+     *  blackhole, never the resolveOutboundTag "proxy" fallback
+     *  (assigned apps must not silently ride the main config),
+     *  and no port-53 DNS hijack may claim its DNS either. */
+    data class AppInbound(
+        val tag: String,
+        val port: Int,
+        val outboundTag: String,
+        val blocked: Boolean = false,
+    )
 
     data class LaneSocks(val port: Int, val user: String = "", val pass: String = "")
 
@@ -723,6 +732,223 @@ object XrayJsonBuilder {
             liftCustomOutbounds(rawJson, tag)
         }
 
+    /**
+     * A raw MITM-DomainFronting profile used as a per-app lane.
+     * Lifting only its freedom outbound (the Serverless path)
+     * drops the tls-decrypt inbounds, the routing into them and
+     * its own DNS rule — the lane silently becomes plain direct
+     * and, shared by several apps, stops responding under the
+     * lane inbound's short handshake policy. Instead the whole
+     * MITM shape is cloned beside the shared lane inbound:
+     * decrypt inbounds on unique deterministic ports (stride 8
+     * from 26100 by lane port, clear of lane/engine ports) with
+     * mycert.* CA files, every outbound retagged under the lane
+     * (loopback socks ports remapped to the cloned decrypt
+     * ports, mux dropped so no single multiplexed connection
+     * head-of-line-blocks the paired apps), and the raw routing
+     * rules scoped to the lane/decrypt inbounds only — including
+     * its port-53 rule, so lane DNS stays the config's own and
+     * never rides the main DoH hijack. Xray serves the shared
+     * lane inbound concurrently per connection; nothing here
+     * serializes apps.
+     */
+    private class MitmLaneExtras(
+        val inbounds: List<JsonObject>,
+        val outbounds: List<JsonObject>,
+        val rules: List<JsonObject>,
+    )
+
+    private fun mitmLaneExtras(
+        rawJson: String,
+        laneTag: String,
+        appTag: String,
+        appPort: Int,
+    ): MitmLaneExtras? = runCatching {
+        val root = leanJson.parseToJsonElement(Jsonc.strip(rawJson)) as? JsonObject
+            ?: return@runCatching null
+        fun str(o: JsonObject, k: String) = (o[k] as? JsonPrimitive)?.contentOrNull
+        fun portOf(o: JsonObject) = str(o, "port")?.toIntOrNull()
+        val rawInbounds = (root["inbounds"] as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }.orEmpty()
+        val decrypt = rawInbounds.filter { ib ->
+            val protocol = str(ib, "protocol")?.lowercase()
+            val stream = ib["streamSettings"] as? JsonObject
+            val tls = stream?.get("tlsSettings") as? JsonObject
+            protocol in setOf("tunnel", "dokodemo-door") &&
+                (str(stream ?: JsonObject(emptyMap()), "security") == "tls" ||
+                    tls?.get("certificates") != null ||
+                    str(ib, "tag")?.contains("decrypt", true) == true ||
+                    str(ib, "tag")?.contains("mitm", true) == true)
+        }
+        if (decrypt.isEmpty() || decrypt.size > 8) return@runCatching null
+        val basePort = 26100 + (appPort - PerAppFront.LANE_PORT_BASE)
+            .coerceIn(0, PerAppFront.LANE_PORT_SPAN - 1) * 8
+        val decryptTagByOrig = mutableMapOf<String, String>()
+        val decryptPortByOrigPort = mutableMapOf<Int, Int>()
+        val clonedInbounds = decrypt.mapIndexed { index, ib ->
+            val origTag = str(ib, "tag") ?: "decrypt-$index"
+            val cloneTag = "$laneTag-decrypt-" + origTag.map {
+                if (it.isLetterOrDigit() || it == '-' || it == '_') it else '_'
+            }.joinToString("")
+            decryptTagByOrig[origTag] = cloneTag
+            portOf(ib)?.let { decryptPortByOrigPort[it] = basePort + index }
+            val rewritten = rewriteMitmCaFiles(ib) as JsonObject
+            buildJsonObject {
+                rewritten.forEach { (k, v) ->
+                    if (k !in setOf("tag", "listen", "port")) put(k, v)
+                }
+                put("tag", cloneTag)
+                put("listen", "127.0.0.1")
+                put("port", basePort + index)
+            }
+        }
+        val rawOutbounds = (root["outbounds"] as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }.orEmpty()
+        if (rawOutbounds.isEmpty()) return@runCatching null
+        val rawRules = ((root["routing"] as? JsonObject)?.get("rules") as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }.orEmpty()
+        // Default outbound: the catch-all rule's target (only
+        // type/outboundTag keys), else first loopback socks into
+        // a decrypt inbound, else first non-dead outbound.
+        val defaultOrigTag = rawRules.lastOrNull { rule ->
+            rule.keys.all { it in setOf("type", "outboundTag") } &&
+                str(rule, "outboundTag") != null
+        }?.let { str(it, "outboundTag") }
+            ?: rawOutbounds.firstOrNull { ob ->
+                str(ob, "protocol")?.lowercase() in setOf("socks", "http")
+            }?.let { str(it, "tag") }
+            ?: rawOutbounds.firstOrNull {
+                str(it, "protocol")?.lowercase() !in DEAD_END_PROTOCOLS
+            }?.let { str(it, "tag") }
+            ?: return@runCatching null
+        fun outboundTagFor(orig: String): String =
+            if (orig == defaultOrigTag) laneTag else "$laneTag/$orig"
+        fun remapLoopbackPorts(element: JsonElement): JsonElement = when (element) {
+            is JsonObject -> {
+                val address = str(element, "address")
+                val port = portOf(element)
+                JsonObject(element.mapValues { (k, v) ->
+                    if (k == "port" && address in setOf("127.0.0.1", "localhost", "::1") &&
+                        port != null && port in decryptPortByOrigPort
+                    ) {
+                        JsonPrimitive(decryptPortByOrigPort.getValue(port))
+                    } else remapLoopbackPorts(v)
+                })
+            }
+            is JsonArray -> JsonArray(element.map(::remapLoopbackPorts))
+            else -> element
+        }
+        val clonedOutbounds = rawOutbounds.mapNotNull { ob ->
+            val origTag = str(ob, "tag") ?: return@mapNotNull null
+            val sanitized = remapLoopbackPorts(sanitizeOutbound(ob)) as JsonObject
+            buildJsonObject {
+                put("tag", outboundTagFor(origTag))
+                sanitized.forEach { (k, v) ->
+                    when {
+                        // No mux: one multiplexed connection must
+                        // not head-of-line-block every paired app.
+                        k == "tag" || k == "mux" -> Unit
+                        k == "streamSettings" && v is JsonObject -> put(k, buildJsonObject {
+                            v.forEach { (sk, sv) ->
+                                if (sk == "sockopt" && sv is JsonObject) {
+                                    put(sk, buildJsonObject {
+                                        sv.forEach { (ok, ov) ->
+                                            val dialer = (ov as? JsonPrimitive)?.contentOrNull
+                                            if (ok == "dialerProxy" && dialer != null) {
+                                                put(ok, outboundTagFor(dialer))
+                                            } else put(ok, ov)
+                                        }
+                                    })
+                                } else put(sk, sv)
+                            }
+                        })
+                        k == "proxySettings" && v is JsonObject -> put(k, buildJsonObject {
+                            v.forEach { (pk, pv) ->
+                                val target = (pv as? JsonPrimitive)?.contentOrNull
+                                if (pk == "tag" && target != null) {
+                                    put(pk, outboundTagFor(target))
+                                } else put(pk, pv)
+                            }
+                        })
+                        else -> put(k, v)
+                    }
+                }
+            }
+        }
+        if (clonedOutbounds.none { str(it, "tag") == laneTag }) return@runCatching null
+        val knownInboundTags = rawInbounds.mapNotNull { str(it, "tag") }.toSet()
+        val clonedRules = rawRules.mapNotNull { rule ->
+            val outbound = str(rule, "outboundTag") ?: return@mapNotNull null
+            val inboundTags = when (val tags = rule["inboundTag"]) {
+                is JsonArray -> tags.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                is JsonPrimitive -> listOfNotNull(tags.contentOrNull)
+                else -> emptyList()
+            }
+            val scoped = if (inboundTags.isEmpty()) {
+                // Catch-all raw rule: scope to the lane inbound
+                // only, never main traffic and never decrypted
+                // traffic (that would loop back into decrypt).
+                listOf(appTag)
+            } else {
+                inboundTags.mapNotNull { tag ->
+                    decryptTagByOrig[tag]
+                        ?: appTag.takeIf { tag in knownInboundTags }
+                }.distinct()
+            }
+            if (scoped.isEmpty()) return@mapNotNull null
+            buildJsonObject {
+                rule.forEach { (k, v) ->
+                    if (k !in setOf("inboundTag", "outboundTag", "balancerTag")) put(k, v)
+                }
+                put("type", str(rule, "type") ?: "field")
+                putJsonArray("inboundTag") { scoped.forEach { add(it) } }
+                put("outboundTag", outboundTagFor(outbound))
+            }
+        }
+        // DNS/QUIC guards ahead of the cloned raw rules: lane DNS
+        // must never fall into the tls-decrypt tunnel (rewrite
+        // 443) or the main DoH hijack — raw port-53 rule if the
+        // config has one, else its freedom outbound direct.
+        // UDP/443 QUIC cannot ride the TCP decrypt tunnel and
+        // would bypass MITM direct; reject fast so paired apps
+        // fall back to TCP instead of hanging.
+        val guardRules = mutableListOf<JsonObject>()
+        val rawCoversDns = rawRules.any { rule ->
+            rule["port"]?.let { portCovers(it, 53) } == true
+        }
+        if (!rawCoversDns) {
+            rawOutbounds.firstOrNull {
+                str(it, "protocol")?.lowercase() in DIRECT_PROTOCOLS
+            }?.let { direct ->
+                guardRules += buildJsonObject {
+                    put("type", "field")
+                    putJsonArray("inboundTag") { add(appTag) }
+                    put("port", "53")
+                    put("outboundTag", outboundTagFor(str(direct, "tag")!!))
+                }
+            }
+        }
+        rawOutbounds.firstOrNull {
+            str(it, "protocol")?.lowercase() in DEAD_END_PROTOCOLS
+        }?.let { block ->
+            guardRules += buildJsonObject {
+                put("type", "field")
+                putJsonArray("inboundTag") { add(appTag) }
+                put("network", "udp")
+                put("port", "443")
+                put("outboundTag", outboundTagFor(str(block, "tag")!!))
+            }
+        }
+        val allRules = guardRules + clonedRules
+        dev.cluvex.zedsecure.core.LogBus.append(
+            "I/MITM: stage=lane-injected appInbound=$appTag@$appPort " +
+                "decrypt=${clonedInbounds.map { str(it, "tag") to portOf(it) }} " +
+                "outbounds=${clonedOutbounds.size} rules=${allRules.size} " +
+                "ca=${MitmDomainFronting.CERT_FILE} dns=own-rule concurrency=per-connection",
+        )
+        MitmLaneExtras(clonedInbounds, clonedOutbounds, allRules)
+    }.getOrNull()
+
     private fun liftWithDependencies(outbounds: List<JsonObject>, main: JsonObject, tag: String): List<JsonObject> {
         fun tagOf(o: JsonObject) = (o["tag"] as? JsonPrimitive)?.content
         fun dependenciesOf(o: JsonObject): List<String> = listOfNotNull(
@@ -799,10 +1025,27 @@ object XrayJsonBuilder {
                 built.outbounds.takeIf { it.isNotEmpty() }?.let { tag to it }
             }.toMap()
         }
+        // Raw MITM lane: clone decrypt inbounds/routing beside
+        // the shared lane inbound (see mitmLaneExtras); other
+        // custom lanes lift outbounds as before.
+        val mitmExtrasByAppTag: Map<String, MitmLaneExtras> =
+            if (forSpeedtest) emptyMap() else options.appInbounds
+                .filterNot { it.blocked }
+                .mapNotNull { app ->
+                    val raw = options.customRuleOutbounds[app.outboundTag]
+                        ?: return@mapNotNull null
+                    mitmLaneExtras(
+                        raw, emittedTagFor(app.outboundTag), app.tag, app.port,
+                    )?.let { app.tag to it }
+                }.toMap()
         val customOutbounds: Map<String, List<JsonObject>> = if (forSpeedtest) emptyMap() else {
             options.customRuleOutbounds.mapNotNull { (ruleTag, raw) ->
                 val tag = emittedTagFor(ruleTag)
-                liftLaneOutbounds(raw, tag)?.takeIf { it.isNotEmpty() }?.let { tag to it }
+                val mitm = options.appInbounds
+                    .firstOrNull { it.outboundTag == ruleTag }
+                    ?.let { mitmExtrasByAppTag[it.tag] }
+                (mitm?.outbounds ?: liftLaneOutbounds(raw, tag))
+                    ?.takeIf { it.isNotEmpty() }?.let { tag to it }
             }.toMap()
         }
         val laneSocks: Map<String, JsonObject> = if (forSpeedtest) emptyMap() else {
@@ -847,8 +1090,23 @@ object XrayJsonBuilder {
                             put("tag", app.tag); put("port", app.port)
                             put("protocol", "socks"); put("listen", "127.0.0.1")
                             putJsonObject("settings") { put("auth", "noauth"); put("udp", true); put("userLevel", 8) }
-                            put("sniffing", sniffingBlock(options))
+                            // MITM lane: sniff for routing/adult
+                            // only, keep the original IP dest for
+                            // the tls-decrypt tunnel (routeOnly).
+                            put(
+                                "sniffing",
+                                sniffingBlock(
+                                    options,
+                                    routeOnlyOverride = true
+                                        .takeIf { app.tag in mitmExtrasByAppTag },
+                                ),
+                            )
                         })
+                    }
+                    // Cloned MITM tls-decrypt inbounds (unique
+                    // ports/tags per lane, mycert.* CA).
+                    mitmExtrasByAppTag.values.forEach { extras ->
+                        extras.inbounds.forEach { add(it) }
                     }
                     options.engineFront?.egress?.let { add(egressInbound(it)) }
                     if (options.appendHttpProxy) add(httpInbound(socksPort + 1, options))
@@ -918,21 +1176,51 @@ object XrayJsonBuilder {
                         }
                     }
 
+                    // MITM lane raw rules (scoped to lane/decrypt
+                    // inbounds, incl. its own port-53 DNS rule)
+                    // ahead of the generic lane rule below, which
+                    // stays the fallback to the lane outbound.
+                    mitmExtrasByAppTag.values.forEach { extras ->
+                        extras.rules.forEach { add(it) }
+                    }
+
                     // Per-app DNS: port 53 from an app inbound goes to
                     // Xray DNS handling, resolved via that lane below.
-                    if (localDnsActive(options)) options.appInbounds.forEach { app ->
-                        addJsonObject {
-                            put("type", "field")
-                            putJsonArray("inboundTag") { add(app.tag) }
-                            put("port", "53"); put("outboundTag", TAG_DNS_OUT)
-                        }
+                    // EXCEPT a Serverless/MITM lane: like a Serverless
+                    // main, it keeps its OWN DNS — its app DNS is an
+                    // ordinary flow through the lane outbound, never
+                    // hijacked into this config's shared dns-module,
+                    // whose forced Cloudflare DoH dial (1.1.1.1:443)
+                    // died EOF on that path (A54 log). The lane rule
+                    // right below claims port 53 like any other port.
+                    val serverlessLaneTags = options.customRuleOutbounds
+                        .filterValues { CustomConfig.isMitmOrServerless(it) }
+                        .keys
+                    if (serverlessLaneTags.isNotEmpty()) {
+                        dev.cluvex.zedsecure.core.LogBus.append(
+                            "I/PerAppDns: stage=serverless-lane own-dns-kept " +
+                                "doh-hijack=off lanes=$serverlessLaneTags",
+                        )
                     }
+                    if (localDnsActive(options)) options.appInbounds
+                        .filter { !it.blocked && it.outboundTag !in serverlessLaneTags }
+                        .forEach { app ->
+                            addJsonObject {
+                                put("type", "field")
+                                putJsonArray("inboundTag") { add(app.tag) }
+                                put("port", "53"); put("outboundTag", TAG_DNS_OUT)
+                            }
+                        }
                     // Per-app lanes win over domain rules (explicit choice).
                     options.appInbounds.forEach { app ->
                         addJsonObject {
                             put("type", "field")
                             putJsonArray("inboundTag") { add(app.tag) }
-                            put("outboundTag", resolveOutboundTag(app.outboundTag))
+                            put(
+                                "outboundTag",
+                                if (app.blocked) "block"
+                                else resolveOutboundTag(app.outboundTag),
+                            )
                         }
                     }
 
@@ -1565,6 +1853,7 @@ object XrayJsonBuilder {
         laneRules: List<JsonObject> = emptyList(),
         hijackInboundTags: List<String> = emptyList(),
         synthesizeDomainStrategy: Boolean = true,
+        trailingRules: List<JsonObject> = emptyList(),
     ): JsonObject {
         val existing = (routing?.get("rules") as? JsonArray).orEmpty()
         val alreadyHijacked = existing.any { element ->
@@ -1603,6 +1892,11 @@ object XrayJsonBuilder {
                     put("outboundTag", dnsProxyTag)
                 }
                 existing.forEach { add(it) }
+                // After the config's own rules: a default-inbound
+                // fallback only catches flows the raw routing
+                // missed (which would otherwise fall to the first
+                // outbound, usually plain direct).
+                trailingRules.forEach { add(it) }
             }
         }
     }
@@ -1815,13 +2109,32 @@ object XrayJsonBuilder {
         // config, preserving its own routing/DNS. Previously the
         // planner refused to start at all in this combination.
         val laneInbounds = if (forSpeedtest) emptyList() else options.appInbounds
+        // Raw MITM lane on a raw main: clone its decrypt
+        // inbounds/routing at unique ports/tags (the main's own
+        // 11666/11777 stay untouched for main traffic).
+        val mitmExtrasByAppTag: Map<String, MitmLaneExtras> =
+            laneInbounds.filterNot { it.blocked }.mapNotNull { app ->
+                val raw = options.customRuleOutbounds[app.outboundTag]
+                    ?: return@mapNotNull null
+                mitmLaneExtras(
+                    raw, emittedTagFor(app.outboundTag), app.tag, app.port,
+                )?.let { app.tag to it }
+            }.toMap()
         val laneOutboundLists: Map<String, List<JsonObject>> = laneInbounds.associate { app ->
             val tag = emittedTagFor(app.outboundTag)
             val built: List<JsonObject> = when {
+                // Degraded lane on a raw main: blackhole outbound
+                // under the lane tag, so its rule blocks instead
+                // of throwing (whole plan) or riding the main.
+                app.blocked -> listOf(buildJsonObject {
+                    put("tag", tag); put("protocol", "blackhole")
+                })
                 options.laneSocksOutbounds[app.outboundTag] != null ->
                     listOf(laneSocksOutbound(tag, options.laneSocksOutbounds.getValue(app.outboundTag)))
                 options.ruleOutbounds[app.outboundTag] != null ->
                     listOf(serverOutbound(options.ruleOutbounds.getValue(app.outboundTag), options, tag))
+                mitmExtrasByAppTag[app.tag] != null ->
+                    mitmExtrasByAppTag.getValue(app.tag).outbounds
                 options.customRuleOutbounds[app.outboundTag] != null ->
                     liftLaneOutbounds(options.customRuleOutbounds.getValue(app.outboundTag), tag).orEmpty()
                 else -> emptyList()
@@ -1833,19 +2146,31 @@ object XrayJsonBuilder {
             }
             tag to built
         }
+        // A Serverless/MITM LANE keeps its own DNS exactly like a
+        // Serverless main (see assemble): no port-53 hijack into
+        // this config's dns-module / forced Cloudflare DoH, which
+        // died EOF 1.1.1.1:443 on that path. Other lanes on a
+        // non-serverless raw main keep the hijack as before.
+        fun laneIsServerless(app: AppInbound): Boolean =
+            options.customRuleOutbounds[app.outboundTag]
+                ?.let { CustomConfig.isMitmOrServerless(it) } == true
         val laneRules: List<JsonObject> = laneInbounds.flatMap { app ->
-            // Serverless/MITM main: no lane port-53 rule into the
-            // MAIN config's dns-module — a lane app's DNS is an
-            // ordinary flow through its own lane outbound, exactly
-            // like the per-app front treats it. Non-serverless raw
-            // keeps the hijack into its forced-Cloudflare module.
-            val dnsRule = if (serverless) emptyList() else listOf(buildJsonObject {
+            // MITM lane raw rules first (own DNS + decrypt
+            // routing), generic lane rule below is the fallback.
+            val mitmRules = mitmExtrasByAppTag[app.tag]?.rules.orEmpty()
+            // Serverless/MITM main OR lane: no lane port-53 rule
+            // into the MAIN config's dns-module — a lane app's DNS
+            // is an ordinary flow through its own lane outbound,
+            // exactly like the per-app front treats it.
+            // Non-serverless raw + non-serverless lane keeps the
+            // hijack into its forced-Cloudflare module.
+            val dnsRule = if (serverless || laneIsServerless(app) || app.blocked) emptyList() else listOf(buildJsonObject {
                 put("type", "field")
                 putJsonArray("inboundTag") { add(app.tag) }
                 put("port", "53")
                 put("outboundTag", dnsOutTag)
             })
-            dnsRule + buildJsonObject {
+            mitmRules + dnsRule + buildJsonObject {
                 put("type", "field")
                 putJsonArray("inboundTag") { add(app.tag) }
                 put("outboundTag", emittedTagFor(app.outboundTag))
@@ -1858,11 +2183,92 @@ object XrayJsonBuilder {
             }
             .mapNotNull { (it["tag"] as? JsonPrimitive)?.content }
             .ifEmpty { listOf(TAG_SOCKS_IN) }
+        // Raw MITM/Serverless main + per-app lanes (A54: MITM main
+        // + Telegram=MASQUE / Instagram=Serverless lanes, browser
+        // on the default route dead; lanes removed = works). The
+        // front's default route enters this config's first local
+        // inbound (rewritten to socksPort below); pin its DNS and
+        // default explicitly so nothing depends on rule shape:
+        //  - DNS: if no raw rule already claims port 53 for the
+        //    main inbound, add one to the config's own freedom
+        //    outbound (its own DNS, never the dns-module/DoH
+        //    hijack, which stays off for serverless mains).
+        //  - Default: if the raw routing has no catch-all, flows
+        //    it misses would fall to the FIRST outbound (plain
+        //    direct in MITM configs) instead of the MITM/default
+        //    outbound; append a main-inbound fallback to the
+        //    config's TLS/default outbound after its own rules.
+        val mainInboundTag = ((root["inbounds"] as? JsonArray).orEmpty())
+            .mapNotNull { it as? JsonObject }
+            .firstOrNull {
+                (it["protocol"] as? JsonPrimitive)?.content?.lowercase() in LOCAL_INBOUND_PROTOCOLS
+            }
+            ?.let { (it["tag"] as? JsonPrimitive)?.content?.takeIf { t -> t.isNotBlank() } }
+            ?: TAG_SOCKS_IN
+        val rawRuleList = ((baseRouting?.get("rules") as? JsonArray).orEmpty())
+            .mapNotNull { it as? JsonObject }
+        fun ruleInboundTags(rule: JsonObject): List<String> = when (val v = rule["inboundTag"]) {
+            is JsonArray -> v.mapNotNull { (it as? JsonPrimitive)?.content }
+            is JsonPrimitive -> listOf(v.content)
+            else -> emptyList()
+        }
+        val mainDnsGuard: List<JsonObject> =
+            if (!serverless || forSpeedtest || laneInbounds.isEmpty()) emptyList()
+            else {
+                val claimed = rawRuleList.any { rule ->
+                    rule["port"]?.let { portCovers(it, 53) } == true &&
+                        ruleInboundTags(rule).let { it.isEmpty() || mainInboundTag in it }
+                }
+                val ownDnsTag = rawOutbounds.firstOrNull {
+                    protocolOf(it) in DIRECT_PROTOCOLS && tagOf(it) != null
+                }?.let(::tagOf)
+                if (claimed || ownDnsTag == null) emptyList() else listOf(buildJsonObject {
+                    put("type", "field")
+                    putJsonArray("inboundTag") { add(mainInboundTag) }
+                    put("port", "53")
+                    put("outboundTag", ownDnsTag)
+                })
+            }
+        val mainDefaultFallback: List<JsonObject> =
+            if (!serverless || forSpeedtest || laneInbounds.isEmpty()) emptyList()
+            else {
+                val hasCatchAll = rawRuleList.any { rule ->
+                    listOf("inboundTag", "port", "domain", "ip", "protocol", "network", "user")
+                        .none { rule.containsKey(it) } &&
+                        (rule["outboundTag"] as? JsonPrimitive)?.content != null
+                }
+                val defaultTag = if (hasCatchAll) null else
+                    baseRouting?.let(::tlsRouteTag)?.takeIf { tag ->
+                        rawOutbounds.any {
+                            tagOf(it) == tag && protocolOf(it) !in DEAD_END_PROTOCOLS
+                        }
+                    } ?: rawOutbounds.firstOrNull {
+                        protocolOf(it) in setOf("socks", "http") && tagOf(it) != null
+                    }?.let(::tagOf)
+                if (defaultTag == null) emptyList() else listOf(buildJsonObject {
+                    put("type", "field")
+                    putJsonArray("inboundTag") { add(mainInboundTag) }
+                    put("outboundTag", defaultTag)
+                })
+            }
+        if (serverless && !forSpeedtest && laneInbounds.isNotEmpty()) {
+            dev.cluvex.zedsecure.core.LogBus.append(
+                "I/RawMain: stage=front-default inbound=$mainInboundTag@$socksPort " +
+                    "dns=own hijack=off dnsGuard=${mainDnsGuard.isNotEmpty()} " +
+                    "defaultFallback=${mainDefaultFallback.isNotEmpty()} lanes=${laneInbounds.size}",
+            )
+        }
         val forcedRouting = adultForcedRouting(
             baseRouting, adultGeosite, dnsOutTag, dnsTag, dnsProxyTag,
             dnsHijack = !forSpeedtest && !serverless,
-            laneRules = laneRules,
-            hijackInboundTags = rawInboundTags + laneInbounds.map { it.tag },
+            laneRules = laneRules + mainDnsGuard,
+            trailingRules = mainDefaultFallback,
+            // Serverless lane inbounds are never in the port-53
+            // hijack scope either (defense in depth: their lane
+            // rule already wins, but no rule may point their DNS
+            // at the dead DoH path).
+            hijackInboundTags = rawInboundTags +
+                laneInbounds.filterNot { laneIsServerless(it) || it.blocked }.map { it.tag },
             synthesizeDomainStrategy = !serverless,
         )
         if (!forSpeedtest) {
@@ -1908,8 +2314,19 @@ object XrayJsonBuilder {
                                 put("tag", app.tag); put("port", app.port)
                                 put("protocol", "socks"); put("listen", "127.0.0.1")
                                 putJsonObject("settings") { put("auth", "noauth"); put("udp", true); put("userLevel", 8) }
-                                put("sniffing", sniffingBlock(options))
+                                put(
+                                    "sniffing",
+                                    sniffingBlock(
+                                        options,
+                                        routeOnlyOverride = true.takeIf {
+                                            app.tag in mitmExtrasByAppTag
+                                        },
+                                    ),
+                                )
                             })
+                        }
+                        mitmExtrasByAppTag.values.forEach { extras ->
+                            extras.inbounds.forEach { add(it) }
                         }
                         lanInbounds(options, taken = v).forEach { add(it) }
                     }
@@ -1966,8 +2383,19 @@ object XrayJsonBuilder {
                             put("tag", app.tag); put("port", app.port)
                             put("protocol", "socks"); put("listen", "127.0.0.1")
                             putJsonObject("settings") { put("auth", "noauth"); put("udp", true); put("userLevel", 8) }
-                            put("sniffing", sniffingBlock(options))
+                            put(
+                                "sniffing",
+                                sniffingBlock(
+                                    options,
+                                    routeOnlyOverride = true.takeIf {
+                                        app.tag in mitmExtrasByAppTag
+                                    },
+                                ),
+                            )
                         })
+                    }
+                    mitmExtrasByAppTag.values.forEach { extras ->
+                        extras.inbounds.forEach { add(it) }
                     }
                     lanInbounds(options).forEach { add(it) }
                 }
@@ -2027,8 +2455,11 @@ object XrayJsonBuilder {
         return buildJsonObject {
             policy.forEach { (k, v) -> if (k != "levels" && k != "system") put(k, v) }
             putJsonObject("levels") {
-                (base["levels"] as? JsonObject)?.forEach { (k, v) -> put(k, v) }
                 (policy["levels"] as? JsonObject)?.forEach { (k, v) -> put(k, v) }
+                // Base levels last: a raw MITM policy must not
+                // shrink the shared lane inbound (level 8)
+                // handshake back to a few seconds.
+                (base["levels"] as? JsonObject)?.forEach { (k, v) -> put(k, v) }
             }
             putJsonObject("system") {
                 (policy["system"] as? JsonObject)?.forEach { (k, v) -> put(k, v) }
@@ -2253,7 +2684,10 @@ object XrayJsonBuilder {
         put("sniffing", sniffingBlock(options))
     }
 
-    private fun sniffingBlock(options: BuildOptions): JsonObject = buildJsonObject {
+    private fun sniffingBlock(
+        options: BuildOptions,
+        routeOnlyOverride: Boolean? = null,
+    ): JsonObject = buildJsonObject {
         val fake = fakeDnsActive(options) || onionFakeDns(options)
         // Always on: without sniffing, a connection dialed by IP carries
         // no domain for the adult-block rule to match. options.sniffing
@@ -2263,7 +2697,7 @@ object XrayJsonBuilder {
             add("http"); add("tls"); add("quic")
             if (fake) add("fakedns")
         }
-        put("routeOnly", options.routeOnly)
+        put("routeOnly", routeOnlyOverride ?: options.routeOnly)
     }
 
     private fun httpInbound(port: Int, options: BuildOptions = BuildOptions()) = buildJsonObject {
@@ -2355,7 +2789,14 @@ private fun statsPolicy(slowUpstream: Boolean = false) = buildJsonObject {
             putJsonObject("8") {
                 put("connIdle", 300)
                 put("downlinkOnly", 1)
-                put("handshake", 4)
+                // 30s, not 4s: the shared per-app lane inbound
+                // (userLevel 8) serves every paired app
+                // concurrently; a MITM tls-decrypt + domain-front
+                // dial (or a lazy lane engine still starting)
+                // under multi-app load legitimately exceeds 4s,
+                // and the old cap killed handshakes until the
+                // lane "stopped responding".
+                put("handshake", 30)
                 put("uplinkOnly", 1)
                 put("statsUserUplink", false)
                 put("statsUserDownlink", false)
@@ -2406,8 +2847,15 @@ private fun statsPolicy(slowUpstream: Boolean = false) = buildJsonObject {
                     put("id", s.userId)
                     put("encryption", s.encryption.ifBlank { "none" })
                     put("level", 8)
-                    val flow = s.flow?.lowercase()
-                    if (flow != null && flow in ALLOWED_VLESS_FLOWS) put("flow", flow)
+                    // Vision flow is TCP/raw-only (PattNG): a link
+                    // carrying flow=xtls-rprx-vision with
+                    // type=xhttp (panel default) never connects if
+                    // the flow is emitted on the XHTTP outbound.
+                    val flow = s.flow?.trim()?.lowercase()
+                    val net = s.transport.network.trim().lowercase()
+                    if (flow != null && flow in ALLOWED_VLESS_FLOWS &&
+                        net in setOf("tcp", "raw", "")
+                    ) put("flow", flow)
                     putMultiplex(s, options, tag)
                 }
                 Protocol.VMESS -> {
@@ -2797,9 +3245,21 @@ private fun statsPolicy(slowUpstream: Boolean = false) = buildJsonObject {
                 if (hostHeader != null) put("host", hostHeader)
             }
             "xhttp", "splithttp" -> putJsonObject("xhttpSettings") {
-                put("path", path)
-                if (hostHeader != null) put("host", hostHeader)
-                put("mode", t.mode?.takeIf { it.isNotBlank() } ?: "auto")
+                put("path", if (path.startsWith("/")) path else "/$path")
+                // Host header: explicit host, else the SNI (links
+                // often carry only sni=; omitting host made Xray
+                // present the dial address, which a Reality dest /
+                // CDN front rejects). PattNG presents host||sni.
+                val xhttpHost = hostHeader?.split(",")?.firstOrNull()?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: s.tls.sni?.takeIf { it.isNotBlank() }
+                if (xhttpHost != null) put("host", xhttpHost)
+                put(
+                    "mode",
+                    t.mode?.trim()?.lowercase()
+                        ?.takeIf { it in setOf("auto", "packet-up", "stream-up", "stream-one") }
+                        ?: "auto",
+                )
 
                 t.xhttpExtra?.takeIf { it.isNotBlank() }?.let { raw ->
                     (runCatching { Json.parseToJsonElement(raw) }.getOrNull() as? JsonObject)
@@ -2848,16 +3308,25 @@ private fun statsPolicy(slowUpstream: Boolean = false) = buildJsonObject {
         val sec = s.tls.security.lowercase()
         if (sec == "tls" || sec == "reality") {
             put("security", sec)
-            val serverName = s.tls.sni?.takeIf { it.isNotBlank() }
-                ?: hostHeader?.split(",")?.firstOrNull()?.takeIf { it.isNotBlank() }
+            val serverName = s.tls.sni?.trim()?.takeIf { it.isNotBlank() }
+                ?: hostHeader?.split(",")?.firstOrNull()?.trim()?.takeIf { it.isNotBlank() }
+                // Reality needs a serverName (dest SNI): fall back
+                // to a domain dial address when the link has
+                // neither sni nor host.
+                ?: s.address.trim().takeIf { it.isNotBlank() && !isIpLiteral(it) }
 
-            val fingerprint = s.tls.fingerprint?.lowercase()?.takeIf { fp ->
+            val fingerprint = s.tls.fingerprint?.trim()?.lowercase()?.takeIf { fp ->
                 if (sec == "reality") {
                     fp != "unsafe" && fp != "hellogolang" && (isPresetFingerprint(fp) || fp.startsWith("hello"))
                 } else {
                     fp == "unsafe" || isPresetFingerprint(fp) || fp.startsWith("hello")
                 }
-            }
+            } ?: if (sec == "reality") {
+                // Reality is uTLS-only: no/invalid fp in the link
+                // must still emit a fingerprint (PattNG/manual
+                // default chrome), or the handshake never starts.
+                "chrome"
+            } else null
             val pinned = s.pinnedCertSha256?.takeIf { it.isNotBlank() }
 
             val settings = buildJsonObject {
@@ -2884,9 +3353,12 @@ private fun statsPolicy(slowUpstream: Boolean = false) = buildJsonObject {
                     s.tls.echConfigList?.takeIf { it.isNotBlank() }?.let { put("echConfigList", it) }
                     if (options.useSystemCa) put("useSystemCA", true)
                 } else {
-                    s.tls.publicKey?.takeIf { it.isNotBlank() }?.let { put("publicKey", it) }
-                    s.tls.shortId?.takeIf { it.isNotBlank() }?.let { put("shortId", it) }
-                    s.tls.spiderX?.takeIf { it.isNotBlank() }?.let { put("spiderX", it) }
+                    s.tls.publicKey?.trim()?.takeIf { it.isNotBlank() }?.let { put("publicKey", it) }
+                    s.tls.shortId?.trim()?.takeIf { it.isNotBlank() }?.let { put("shortId", it) }
+                    put(
+                        "spiderX",
+                        s.tls.spiderX?.trim()?.takeIf { it.isNotBlank() } ?: "/",
+                    )
 
                     s.tls.mldsa65Verify?.takeIf { it.isNotBlank() }?.let { put("mldsa65Verify", it) }
                     // PQ opt-in only; off = realitySettings unchanged.

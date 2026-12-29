@@ -94,6 +94,24 @@ class ZedVpnService : VpnService() {
     private var outerDnsTunnel: DnsTunnelController? = null
     private var outerMasterDns: MasterDnsController? = null
 
+    // Dedicated per-app lane slots, separate from main AND
+    // cross-chain outer/inner slots: a lane of the same kind as a
+    // chain side ([xray, aether] main + aether lane) runs beside
+    // it on its lane port / instanceTag=lane state instead of
+    // clobbering outerAether (which killed the whole per-app plan
+    // or the carrier). One lane engine per kind (planner degrades
+    // duplicates), so one slot per kind is enough.
+    private var laneAether: AetherController? = null
+    private var laneLantern: LanternController? = null
+    private var laneGeph: GephController? = null
+    private var laneFirefox: FirefoxController? = null
+    private var laneAppsScript: AppsScriptController? = null
+    private var lanePsiphon: PsiphonController? = null
+    private var laneTor: dev.cluvex.zedsecure.core.tor.TorController? = null
+    private var laneSsh: SshController? = null
+    private var laneDnsTunnel: DnsTunnelController? = null
+    private var laneMasterDns: MasterDnsController? = null
+
     // Domain/IP kill switch blocklist-only mode (main VPN off).
     @Volatile private var blocklistOnly = false
     @Volatile private var suppressBlocklistResume = false
@@ -108,6 +126,11 @@ class ZedVpnService : VpnService() {
         java.util.concurrent.ConcurrentHashMap<String, dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason>()
     private val lazyLaneWarnedNoEngine =
         java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    // Raw/link lanes registered eager via their injected Xray
+    // lane inbound (no engine to lazy-start). profileId -> lane.
+    // A flow for one of these is routed, never "no lazy engine".
+    private val registeredRawLanes =
+        java.util.concurrent.ConcurrentHashMap<String, dev.cluvex.zedsecure.domain.config.PerAppFront.Lane>()
     private var lazyLaneCommandHandler:
         dev.cluvex.zedsecure.core.PerAppLaneState.CommandHandler? = null
     private var lazyLaneJob: Job? = null
@@ -238,14 +261,21 @@ class ZedVpnService : VpnService() {
                         if (!startProxyOnly && !rebuildPerAppLanes(startKind, config)) {
                             return@withLock
                         }
+                        // Planned lanes only: recomputing from
+                        // assignments would resurrect degraded /
+                        // clashing lanes. A lane config failure
+                        // degrades that lane (blocked inbound),
+                        // never the whole start.
                         val laneEngines = if (startProxyOnly) emptyList()
-                            else runCatching { StartPlanner(this@ZedVpnService).laneEngines() }
-                                .getOrElse {
-                                    LogBus.append("E/PerApp: lane engine config failed: ${it.message}")
-                                    VpnManager.onError(getString(R.string.per_app_config_unresolvable))
-                                    stopEverything()
-                                    return@withLock
-                                }
+                            else runCatching {
+                                StartPlanner(this@ZedVpnService).laneEngines(perAppLanes)
+                            }.getOrElse {
+                                LogBus.append(
+                                    "E/PerApp: lane engine config failed: ${it.message} " +
+                                        "(lanes degraded blocked, main proceeds)",
+                                )
+                                emptyList()
+                            }
                         startLaneEngines(laneEngines) {
                             startTunnel(config, socksPort, startKind)
                         }
@@ -1315,6 +1345,7 @@ class ZedVpnService : VpnService() {
                 )
             }.onFailure { Log.e(TAG, "lane front could not be built", it) }.getOrNull()
             val laneFrontPort = freePairFor(localProxyPort)
+            if (laneFront != null && !verifyLaneInbounds(laneFront, "singbox-lane-front")) return
             if (laneFront == null || !FrontCore.start(this, ported(laneFront, laneFrontPort))) {
                 VpnManager.onError(coreStartError(FrontCore.lastError))
                 stopEverything(); return
@@ -1329,9 +1360,19 @@ class ZedVpnService : VpnService() {
         mergedJson = dev.cluvex.zedsecure.domain.config.DomainKillSwitch
             .mergeIntoSingBox(mergedJson, killSwitchLists(appSettings))
         val securedJson = localAuth?.let { dev.cluvex.zedsecure.domain.config.LocalProxyAuth.secureSingBox(mergedJson, it) } ?: mergedJson
+        // A Serverless lane keeps its own DNS: no hijack-dns and
+        // no cloudflare-dns DoH in the final sing-box JSON (that
+        // dial died EOF 1.1.1.1:443); other sing-box mains keep
+        // hijack + Cloudflare resolver exactly as before.
+        val hijackDns = perAppLanes.none { it.serverless }
+        if (!hijackDns) {
+            LogBus.append(
+                "I/PerAppDns: stage=serverless-lane singbox-main hijack-dns=off doh=off",
+            )
+        }
         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
             try {
-                engine.start(securedJson)
+                engine.start(securedJson, hijackDns = hijackDns)
             } catch (e: Exception) {
                 Log.e(TAG, "sing-box failed to start", e)
                 VpnManager.onError(engineFailed(R.string.engine_singbox_failed, e.message))
@@ -1420,12 +1461,43 @@ class ZedVpnService : VpnService() {
         finishConnected()
     }
 
+    /**
+     * Fail closed before a core/front starts when a per-app lane
+     * inbound is missing from the final Xray JSON: the sing-box
+     * front would route that app at a dead SOCKS port (raw/
+     * serverless lanes b1492/8aa8 in the A54 log). Returns true
+     * when every lane inbound is present at its exact port (or
+     * there are no lanes).
+     */
+    private fun verifyLaneInbounds(configJson: String, where: String): Boolean {
+        if (perAppLanes.isEmpty()) return true
+        if (configHasLaneInbounds(VpnManager.KIND_XRAY, configJson)) {
+            LogBus.append(
+                "I/PerApp: lane inbounds verified in $where: " +
+                    perAppLanes.joinToString {
+                        it.profileId + "=" + it.inboundTag + "@" + it.xrayPort +
+                            if (it.rawInjected) "(raw-injected)" else ""
+                    },
+            )
+            return true
+        }
+        LogBus.append(
+            "E/PerApp: lane inbound missing in $where for " +
+                perAppLanes.joinToString { it.profileId + "@" + it.xrayPort } +
+                "; refusing to route assigned apps at a dead SOCKS port",
+        )
+        VpnManager.onError(getString(R.string.per_app_config_unresolvable))
+        stopEverything()
+        return false
+    }
+
     private fun startXrayWithPerAppFront(
         configJson: String,
         preferredPort: Int,
         settings: AppSettings,
         descriptor: ParcelFileDescriptor? = null,
     ) {
+        if (!verifyLaneInbounds(configJson, "xray-main")) return
         val socksPort = freePairFor(preferredPort)
         LogBus.append("I/XrayMain: starting core with per-app front kind=$kind lanes=${perAppLanes.size} bytes=${configJson.length}")
         if (!XrayController.start(ported(configJson, socksPort))) {
@@ -1436,7 +1508,52 @@ class ZedVpnService : VpnService() {
         onXrayStarted()
         VpnManager.setActiveKind(kind)
         advance(VpnNotifications.Stage.Engine)
-        startPerAppFront(socksPort, settings, descriptor)
+        // Raw MITM/Serverless main + lanes: the front default
+        // route dials this core's main inbound at socksPort and
+        // browser DNS must stay the config's OWN resolver (the
+        // no-lanes TUN used exactly these servers); substituting
+        // 1.1.1.1 in the front killed browser DNS with lanes set.
+        val ownDns = if (dev.cluvex.zedsecure.domain.config.CustomConfig
+                .isMitmOrServerless(configJson)
+        ) ownPlainDnsServers(configJson) else emptyList()
+        if (ownDns.isNotEmpty()) {
+            LogBus.append(
+                "I/PerApp: raw main own DNS kept in front dns=$ownDns " +
+                    "defaultInbound@$socksPort hijack=off",
+            )
+        }
+        startPerAppFront(socksPort, settings, descriptor, dnsServers = ownDns)
+    }
+
+    /** Plain IP DNS servers from a raw config's own dns block
+     *  (same extraction the no-lanes TUN DNS used); DoH URLs and
+     *  hostnames are skipped — the front needs a TUN DNS address. */
+    private fun ownPlainDnsServers(configJson: String): List<String> {
+        val servers = mutableListOf<String>()
+        runCatching {
+            val dns = JSONObject(configJson).optJSONObject("dns") ?: return@runCatching
+            val entries = dns.optJSONArray("servers") ?: return@runCatching
+            for (i in 0 until entries.length()) {
+                val entry = entries.opt(i)
+                val addr = when (entry) {
+                    is String -> entry
+                    is JSONObject -> entry.optString("address").ifBlank { null }
+                    else -> null
+                } ?: continue
+                val bare = addr.trim()
+                    .removePrefix("udp://").removePrefix("tcp://")
+                    .substringBefore('/')
+                val host = when {
+                    bare.startsWith("[") -> bare.substringAfter('[').substringBefore(']')
+                    bare.count { it == ':' } == 1 -> bare.substringBefore(':')
+                    else -> bare
+                }
+                if (XrayJsonBuilder.isIpLiteral(host) && host !in servers) {
+                    servers += host
+                }
+            }
+        }
+        return servers
     }
 
     /**
@@ -1452,6 +1569,7 @@ class ZedVpnService : VpnService() {
         defaultPort: Int,
         settings: AppSettings,
         descriptor: ParcelFileDescriptor?,
+        dnsServers: List<String> = emptyList(),
     ) {
         val engine = SingBoxEngine(
             service = this, session = remark, settings = settings,
@@ -1466,6 +1584,7 @@ class ZedVpnService : VpnService() {
         val frontJson = dev.cluvex.zedsecure.domain.config.DomainKillSwitch.mergeIntoSingBox(
             dev.cluvex.zedsecure.domain.config.PerAppFront.build(
                 perAppLanes, defaultPort, ipv6 = settings.enableIpv6, auth = localAuth,
+                dnsServers = dnsServers,
                 mhr = mainMhrProfile?.let {
                     dev.cluvex.zedsecure.domain.config.PerAppFront.MhrFront(
                         splitMode = it.appSplitMode,
@@ -1583,9 +1702,14 @@ class ZedVpnService : VpnService() {
     /** Psiphon first, then Aether handshake through it (handshake_via=DE). */
     private fun startPsiphonHandshake(
         settings: dev.cluvex.zedsecure.domain.config.AetherProfile,
+        laneInstance: Boolean = false,
         onReady: (Int) -> Unit,
     ) {
-        val dataDir = java.io.File(filesDir, "psiphon").apply { mkdirs() }
+        // Lane Aether handshake gets its own Psiphon slot/dir, so
+        // it cannot clobber a main/chain Psiphon beside it.
+        val dataDir = java.io.File(
+            filesDir, if (laneInstance) "psiphon-lane" else "psiphon",
+        ).apply { mkdirs() }
         val socks = java.util.concurrent.atomic.AtomicInteger(LocalPorts.PSIPHON_SOCKS)
         val done = java.util.concurrent.atomic.AtomicBoolean(false)
         val config = dev.cluvex.zedsecure.domain.config.PsiphonConfigBuilder.build(
@@ -1601,7 +1725,7 @@ class ZedVpnService : VpnService() {
             onEstablished = { if (done.compareAndSet(false, true)) onReady(socks.get()) },
             onStopped = { if (done.compareAndSet(false, true)) onReady(-1) },
         )
-        outerPsiphon = c
+        if (laneInstance) lanePsiphon = c else outerPsiphon = c
         if (!c.start()) { if (done.compareAndSet(false, true)) onReady(-1) }
     }
 
@@ -1625,6 +1749,7 @@ class ZedVpnService : VpnService() {
         }
             .onFailure { Log.e(TAG, "the routing front could not be built", it) }
             .getOrNull()
+        if (front != null && !verifyLaneInbounds(front, "aether-front")) return
         if (front == null || !FrontCore.start(this, ported(front, port))) {
             VpnManager.onError(coreStartError(FrontCore.lastError))
             stopEverything(); return
@@ -1679,21 +1804,54 @@ class ZedVpnService : VpnService() {
         outer: Boolean,
         preferredPort: Int = 0,
         instanceTag: String = "",
+        laneInstance: Boolean = false,
         onReady: (Int) -> Unit,
     ) {
-        val settings = aetherSettingsOf(configJson) ?: return onReady(-1)
+        val settings = aetherSettingsOf(configJson) ?: run {
+            if (laneInstance) {
+                laneEngineStartFailed(
+                    outer = true, VpnManager.KIND_AETHER,
+                    getString(R.string.config_invalid), onReady, lane = true,
+                )
+            } else onReady(-1)
+            return
+        }
         if (tcpOnlyUpstream && !settings.overMasque) {
+            if (laneInstance) {
+                laneEngineStartFailed(
+                    outer = true, VpnManager.KIND_AETHER,
+                    getString(R.string.crosschain_udp_unsupported, "WireGuard", engineLabel(crossOuterKind)),
+                    onReady, lane = true,
+                )
+                return
+            }
             VpnManager.onError(getString(R.string.crosschain_udp_unsupported, "WireGuard", engineLabel(crossOuterKind)))
             stopEverything(); return
         }
         val controller = AetherController(this, instanceTag)
-        if (outer) outerAether = controller else aether = controller
+        when {
+            laneInstance -> laneAether = controller
+            outer -> outerAether = controller
+            else -> aether = controller
+        }
+        fun isCurrent() = when {
+            laneInstance -> laneAether === controller
+            outer -> outerAether === controller
+            else -> aether === controller
+        }
         val enginePort = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.AETHER, setOfNotNull(upstreamPort))
         val carrier = upstreamPort?.let { "socks5://127.0.0.1:$it" }
         val handshake = carrier != null && settings.carrierIsHandshake
         if (carrier == null && settings.usesHandshakeVia) {
-            startPsiphonHandshake(settings) { psiphonPort ->
-                if (psiphonPort <= 0) onReady(-1) else {
+            startPsiphonHandshake(settings, laneInstance = laneInstance) { psiphonPort ->
+                if (psiphonPort <= 0) {
+                    if (laneInstance) {
+                        laneEngineStartFailed(
+                            outer = true, VpnManager.KIND_AETHER,
+                            getString(R.string.crosschain_outer_failed), onReady, lane = true,
+                        )
+                    } else onReady(-1)
+                } else {
                     val args = dev.cluvex.zedsecure.domain.config.AetherCommand.build(
                         settings, enginePort, controller.configPath,
                         handshakeVia = "socks5://127.0.0.1:$psiphonPort",
@@ -1701,7 +1859,12 @@ class ZedVpnService : VpnService() {
                     )
                     scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                         val ok = controller.start(args) && controller.awaitReady(enginePort, settings.readyBudgetMs)
-                        onReady(if (ok) enginePort else -1)
+                        if (!isCurrent()) return@launch
+                        if (ok) onReady(enginePort)
+                        else laneEngineStartFailed(
+                            outer, VpnManager.KIND_AETHER,
+                            controller.failureMessage(), onReady, lane = laneInstance,
+                        )
                     }
                 }
             }
@@ -1717,13 +1880,13 @@ class ZedVpnService : VpnService() {
                 tcpOnlyUpstream = tcpOnlyUpstream && !handshake,
             )
             val ok = controller.start(arguments) && controller.awaitReady(enginePort, settings.readyBudgetMs)
-            if ((if (outer) outerAether else aether) !== controller) return@launch
+            if (!isCurrent()) return@launch
             if (ok) {
                 onReady(enginePort)
             } else {
                 laneEngineStartFailed(
                     outer, VpnManager.KIND_AETHER,
-                    controller.failureMessage(), onReady,
+                    controller.failureMessage(), onReady, lane = laneInstance,
                 )
             }
         }
@@ -1767,28 +1930,37 @@ class ZedVpnService : VpnService() {
     }
 
     /** Lantern as a cross-chain carrier: ready means its SOCKS port carries traffic. */
-    private fun startLanternEngine(outer: Boolean, serverTag: String, preferredPort: Int = 0, instanceTag: String = "", onReady: (Int) -> Unit) {
+    private fun startLanternEngine(outer: Boolean, serverTag: String, preferredPort: Int = 0, instanceTag: String = "", laneInstance: Boolean = false, onReady: (Int) -> Unit) {
         val controller = LanternController(this, instanceTag)
-        if (outer) outerLantern = controller else lantern = controller
+        when {
+            laneInstance -> laneLantern = controller
+            outer -> outerLantern = controller
+            else -> lantern = controller
+        }
+        fun isCurrent() = when {
+            laneInstance -> laneLantern === controller
+            outer -> outerLantern === controller
+            else -> lantern === controller
+        }
         val port = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.LANTERN)
         val httpPort = LocalPortPicker.pick(LocalPorts.LANTERN_HTTP, setOf(port))
         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
             // Same one-retry rule as startLantern: Timeout only.
             var ok = controller.start(port, httpPort, serverTag) && controller.awaitReady()
-            if (!ok && (if (outer) outerLantern else lantern) === controller &&
+            if (!ok && isCurrent() &&
                 controller.failure == LanternController.Failure.Timeout
             ) {
                 Log.i(TAG, "lantern carrier timed out, retrying once")
                 controller.stop()
                 ok = controller.start(port, httpPort, serverTag) && controller.awaitReady()
             }
-            if ((if (outer) outerLantern else lantern) !== controller) return@launch
+            if (!isCurrent()) return@launch
             if (ok) {
                 onReady(port)
             } else {
                 laneEngineStartFailed(
                     outer, VpnManager.KIND_LANTERN,
-                    controller.failureMessage(), onReady,
+                    controller.failureMessage(), onReady, lane = laneInstance,
                 )
             }
         }
@@ -1826,28 +1998,45 @@ class ZedVpnService : VpnService() {
     }
 
     /** Geph as a cross-chain carrier: ready means its SOCKS port carries traffic. */
-    private fun startGephEngine(outer: Boolean, configJson: String, preferredPort: Int = 0, instanceTag: String = "", onReady: (Int) -> Unit) {
+    private fun startGephEngine(outer: Boolean, configJson: String, preferredPort: Int = 0, instanceTag: String = "", laneInstance: Boolean = false, onReady: (Int) -> Unit) {
         val profile = gephProfileOf(configJson)
         if (profile == null || !GephController.isSupported(this)) {
-            VpnManager.onError(
-                getString(if (profile == null) R.string.config_invalid else R.string.geph_missing),
+            val message = getString(
+                if (profile == null) R.string.config_invalid else R.string.geph_missing,
             )
-            stopEverything(); return
+            if (laneInstance) {
+                laneEngineStartFailed(
+                    outer = true, VpnManager.KIND_GEPH, message, onReady, lane = true,
+                )
+            } else {
+                VpnManager.onError(message)
+                stopEverything()
+            }
+            return
         }
         val controller = GephController(this, instanceTag)
-        if (outer) outerGeph = controller else geph = controller
+        when {
+            laneInstance -> laneGeph = controller
+            outer -> outerGeph = controller
+            else -> geph = controller
+        }
+        fun isCurrent() = when {
+            laneInstance -> laneGeph === controller
+            outer -> outerGeph === controller
+            else -> geph === controller
+        }
         val port = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.GEPH)
         val httpPort = LocalPortPicker.pick(LocalPorts.GEPH_HTTP, setOf(port))
         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val started = controller.start(profile, port, httpPort)
             val ok = started && controller.awaitReady()
-            if ((if (outer) outerGeph else geph) !== controller) return@launch
+            if (!isCurrent()) return@launch
             if (ok) {
                 onReady(port)
             } else {
                 laneEngineStartFailed(
                     outer, VpnManager.KIND_GEPH,
-                    controller.failureMessage(), onReady,
+                    controller.failureMessage(), onReady, lane = laneInstance,
                 )
             }
         }
@@ -1892,13 +2081,14 @@ class ZedVpnService : VpnService() {
         configJson: String,
         upstreamPort: Int?,
         preferredPort: Int = 0,
+        laneInstance: Boolean = false,
         onReady: (Int) -> Unit,
     ) {
         val config = firefoxConfigOf(configJson)
         if (config == null) {
             laneEngineStartFailed(
                 outer, VpnManager.KIND_FIREFOX,
-                getString(R.string.firefox_no_session), onReady,
+                getString(R.string.firefox_no_session), onReady, lane = laneInstance,
             )
             return
         }
@@ -1914,15 +2104,24 @@ class ZedVpnService : VpnService() {
                 if (reason != null) LogBus.append("W/Firefox: $reason")
             },
         )
-        if (outer) outerFirefox = controller else firefox = controller
+        when {
+            laneInstance -> laneFirefox = controller
+            outer -> outerFirefox = controller
+            else -> firefox = controller
+        }
+        fun isCurrent() = when {
+            laneInstance -> laneFirefox === controller
+            outer -> outerFirefox === controller
+            else -> firefox === controller
+        }
         val port = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.FIREFOX)
         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
             val server = firefoxServerFor(config, upstreamPort)
             if (server == null) {
-                if ((if (outer) outerFirefox else firefox) !== controller) return@launch
+                if (!isCurrent()) return@launch
                 laneEngineStartFailed(
                     outer, VpnManager.KIND_FIREFOX,
-                    getString(R.string.firefox_no_servers), onReady,
+                    getString(R.string.firefox_no_servers), onReady, lane = laneInstance,
                 )
                 return@launch
             }
@@ -1933,13 +2132,13 @@ class ZedVpnService : VpnService() {
                 apiSocksPort = upstreamPort,
                 upstreamSocksPort = upstreamPort,
             ) && controller.awaitReady()
-            if ((if (outer) outerFirefox else firefox) !== controller) return@launch
+            if (!isCurrent()) return@launch
             if (ok) {
                 onReady(port)
             } else {
                 laneEngineStartFailed(
                     outer, VpnManager.KIND_FIREFOX,
-                    getString(R.string.firefox_failed), onReady,
+                    getString(R.string.firefox_failed), onReady, lane = laneInstance,
                 )
             }
         }
@@ -2013,13 +2212,14 @@ class ZedVpnService : VpnService() {
         outer: Boolean,
         configJson: String,
         preferredPort: Int = 0,
+        laneInstance: Boolean = false,
         onReady: (Int) -> Unit,
     ) {
         val profile = appsScriptProfileOf(configJson)
         if (profile == null) {
             laneEngineStartFailed(
                 outer, VpnManager.KIND_APPS_SCRIPT,
-                getString(R.string.apps_script_invalid), onReady,
+                getString(R.string.apps_script_invalid), onReady, lane = laneInstance,
             )
             return
         }
@@ -2030,7 +2230,16 @@ class ZedVpnService : VpnService() {
                 if (reason != null) LogBus.append("E/MHR: stage=engine stopped reason=$reason")
             },
         )
-        if (outer) outerAppsScript = controller else appsScript = controller
+        when {
+            laneInstance -> laneAppsScript = controller
+            outer -> outerAppsScript = controller
+            else -> appsScript = controller
+        }
+        fun isCurrent() = when {
+            laneInstance -> laneAppsScript === controller
+            outer -> outerAppsScript === controller
+            else -> appsScript === controller
+        }
         val port = if (preferredPort > 0) preferredPort else LocalPortPicker.pick(LocalPorts.APPS_SCRIPT)
         val httpPort = LocalPortPicker.pick(LocalPorts.APPS_SCRIPT_HTTP, setOf(port))
         scope.launch(kotlinx.coroutines.Dispatchers.IO) {
@@ -2039,13 +2248,13 @@ class ZedVpnService : VpnService() {
             LogBus.append("I/MHR: stage=engine-started ok=$started; stage=readiness probing real traffic")
             val ok = started && controller.awaitReady()
             LogBus.append("I/MHR: stage=readiness ok=$ok")
-            if ((if (outer) outerAppsScript else appsScript) !== controller) return@launch
+            if (!isCurrent()) return@launch
             if (ok) {
                 onReady(port)
             } else {
                 laneEngineStartFailed(
                     outer, VpnManager.KIND_APPS_SCRIPT,
-                    getString(R.string.apps_script_failed), onReady,
+                    getString(R.string.apps_script_failed), onReady, lane = laneInstance,
                 )
             }
         }
@@ -2222,6 +2431,7 @@ class ZedVpnService : VpnService() {
             .onFailure { Log.e(TAG, "the routing front could not be built", it) }
             .getOrNull()
         val port = freePairFor(localProxyPort)
+        if (front != null && !verifyLaneInbounds(front, "engine-front")) return
         if (front == null || !FrontCore.start(this, ported(front, port))) {
             VpnManager.onError(coreStartError(FrontCore.lastError))
             stopEverything(); return
@@ -3014,6 +3224,16 @@ class ZedVpnService : VpnService() {
         outerSsh?.stop(); outerSsh = null
         outerDnsTunnel?.stop(); outerDnsTunnel = null
         outerMasterDns?.stop(); outerMasterDns = null
+        laneAether?.stop(); laneAether = null
+        laneLantern?.stop(); laneLantern = null
+        laneGeph?.stop(); laneGeph = null
+        laneFirefox?.shutdown(); laneFirefox = null
+        laneAppsScript?.shutdown(); laneAppsScript = null
+        lanePsiphon?.stop(); lanePsiphon = null
+        laneTor?.stop(); laneTor = null
+        laneSsh?.stop(); laneSsh = null
+        laneDnsTunnel?.stop(); laneDnsTunnel = null
+        laneMasterDns?.stop(); laneMasterDns = null
     }
 
     private fun resetSessionState() {
@@ -3027,6 +3247,7 @@ class ZedVpnService : VpnService() {
         // every start path either sets them from its plan or rebuilds
         // them on CMD_START (rebuildPerAppLanes).
         perAppLanes = emptyList()
+        registeredRawLanes.clear()
 
         lastUidRx = -1L
         lastUidTx = -1L
@@ -3170,10 +3391,23 @@ class ZedVpnService : VpnService() {
         }
     }
 
-    private fun armTorBootstrapDeadline(bridged: java.util.concurrent.atomic.AtomicBoolean) {
+    private fun armTorBootstrapDeadline(
+        bridged: java.util.concurrent.atomic.AtomicBoolean,
+        lane: Boolean = false,
+        onLaneTimeout: (() -> Unit)? = null,
+    ) {
         scope.launch {
             kotlinx.coroutines.delay(TOR_BOOTSTRAP_TIMEOUT_MS)
-            if (!bridged.get() && VpnManager.status.value.state.isTransitioning) {
+            if (bridged.get()) return@launch
+            if (lane) {
+                // Lane bootstrap timeout degrades that lane alone;
+                // it must never fail the main tunnel.
+                LogBus.append(
+                    "E/PerApp: tor lane bootstrap timed out after " +
+                        "${TOR_BOOTSTRAP_TIMEOUT_MS / 1000}s (lane degraded blocked)",
+                )
+                if (bridged.compareAndSet(false, true)) onLaneTimeout?.invoke()
+            } else if (VpnManager.status.value.state.isTransitioning) {
                 LogBus.append("E/Tor bootstrap timed out after ${TOR_BOOTSTRAP_TIMEOUT_MS / 1000}s")
                 onTunnelFailed(getString(R.string.tor_bootstrap_timeout))
             }
@@ -3407,26 +3641,33 @@ class ZedVpnService : VpnService() {
 
     /**
      * Start per-app lane engines (Aether/Firefox/Lantern/...) beside
-     * the main Xray, sequentially, each on its deterministic lane
-     * port. Any failure stops everything with a visible error —
-     * assigned apps never silently ride the main config.
+     * the main config, each on its deterministic lane port and lane
+     * controller slot. A lane failure degrades that lane alone
+     * (log + Failed status, apps blocked on their lane inbound);
+     * assigned apps never silently ride the main config and the
+     * main/other lanes are never killed by one lane.
      */
-    /** True when [laneKind] is a lazy lane engine: its failure or
-     *  idle stop must not kill the main VPN; its apps stay
-     *  fail-closed on the dead lane inbound. */
+    /** True when [laneKind] is a lazy lane engine. */
     private fun isLazyLaneKind(laneKind: String): Boolean =
         lazyLaneEngines.any { it.kind == laneKind }
 
+    /**
+     * Engine start failure. [lane] must be explicit, never inferred
+     * from kind: with [xray, aether] main + aether lane, the chain
+     * carrier and the lane share a kind, and a carrier failure must
+     * still stop the start while a lane failure degrades alone.
+     */
     private fun laneEngineStartFailed(
         outer: Boolean,
         laneKind: String,
         message: String,
         onReady: (Int) -> Unit,
+        lane: Boolean = false,
     ) {
-        if (outer && isLazyLaneKind(laneKind)) {
+        if (lane || (outer && isLazyLaneKind(laneKind))) {
             LogBus.append(
-                "E/PerApp: lazy lane engine $laneKind failed to start: $message " +
-                    "(assigned apps stay blocked on their lane, main VPN unaffected)",
+                "E/PerApp: lane engine $laneKind failed to start: $message " +
+                    "(assigned apps stay blocked on their lane, main and other lanes unaffected)",
             )
             lazyLaneEngines.firstOrNull { it.kind == laneKind }?.let {
                 setLazyLaneState(
@@ -3468,23 +3709,91 @@ class ZedVpnService : VpnService() {
 
     /**
      * Start per-app lane engines beside the main config. Eager mode
-     * (lazy toggle off): sequential, any failure stops everything.
+     * (lazy toggle off): sequential, a failure degrades that lane
+     * alone and the rest still start.
      * Lazy mode (default): register and return immediately; each
      * engine starts on first use (foreground app via UsageStats
      * when granted, else first flow through the front) and stops
-     * after ~3 min idle. Link/custom lanes are not engines and are
-     * unaffected either way.
+     * after ~3 min idle. Link/custom (raw) lanes are not engines:
+     * they register eager via their injected lane inbound
+     * ([registerRawLanes]) in both modes, raw-only sessions
+     * included.
      */
+    /**
+     * Register raw/link lanes (no engine) as eager, routed via
+     * the lane inbound injected into the main/front Xray config.
+     * Without this they were invisible to the lazy watcher: their
+     * first flow warned "no lazy engine registered" and nothing
+     * proved the front's lane SOCKS port had a listener behind it
+     * (verifyLaneInbounds checks that at core start). Idempotent
+     * per session; cleared by stopLazyLaneWatcher.
+     */
+    private fun registerRawLanes() {
+        perAppLanes.filter { it.rawInjected }.forEach { lane ->
+            if (registeredRawLanes.put(lane.profileId, lane) == null) {
+                dev.cluvex.zedsecure.core.PerAppLaneState.set(
+                    lane.profileId,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Eager,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason.Eager,
+                    System.currentTimeMillis(),
+                )
+                LogBus.append(
+                    "I/PerApp: raw lane registered profile=${lane.profileId} " +
+                        "route=injected-inbound ${lane.inboundTag}@${lane.xrayPort} " +
+                        "serverless=${lane.serverless} packages=${lane.packages} " +
+                        "(eager, no lazy engine needed)",
+                )
+            }
+        }
+    }
+
+    /**
+     * Publish plan-time degraded lanes (same-engine clash with no
+     * separate instance, duplicate engine, unresolvable profile,
+     * engine-config failure): Failed/Degraded status + log, apps
+     * blocked on the lane's blocked inbound. Main and other lanes
+     * proceed; nothing here stops the start.
+     */
+    private fun registerDegradedLanes() {
+        perAppLanes.filter { it.degraded }.forEach { lane ->
+            dev.cluvex.zedsecure.core.PerAppLaneState.set(
+                lane.profileId,
+                dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Failed,
+                dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason.Degraded,
+                System.currentTimeMillis(),
+            )
+            LogBus.append(
+                "E/PerApp: degraded lane profile=${lane.profileId} " +
+                    "reason=${lane.degradedReason} route=blocked-inbound " +
+                    "${lane.inboundTag}@${lane.xrayPort} packages=${lane.packages} " +
+                    "(assigned apps blocked, main and other lanes unaffected)",
+            )
+        }
+    }
+
     private fun startLaneEngines(
         engines: List<StartPlanner.LaneEngine>,
         then: () -> Unit,
     ) {
+        // Raw lanes register first, engine or not: a session with
+        // only raw/serverless lanes still gets registration,
+        // status and the flow listener below. Geph/Firefox main +
+        // raw lane 8aa8 included: registration is main-kind
+        // agnostic, the engine front carries its injected inbound.
+        registerRawLanes()
+        registerDegradedLanes()
+        val settings = (application as dev.cluvex.zedsecure.ZedSecureApp).container
+            .settingsRepository.settings.value
         if (engines.isEmpty()) {
+            if (settings.perAppLazyLaneEngines &&
+                (registeredRawLanes.isNotEmpty() || perAppLanes.any { it.degraded })
+            ) {
+                lazyLaneEngines = emptyList()
+                startLazyLaneWatcher()
+            }
             then()
             return
         }
-        val settings = (application as dev.cluvex.zedsecure.ZedSecureApp).container
-            .settingsRepository.settings.value
         if (settings.perAppLazyLaneEngines) {
             lazyLaneEngines = engines
             val usageAccess = hasUsageAccess()
@@ -3530,10 +3839,16 @@ class ZedVpnService : VpnService() {
         ) { port ->
             if (port != first.port) {
                 LogBus.append(
-                    "E/PerApp: lane engine ${first.kind} came up on $port, expected ${first.port}",
+                    "E/PerApp: lane engine ${first.kind} came up on $port, expected ${first.port} " +
+                        "(lane degraded blocked, main and other lanes unaffected)",
                 )
-                VpnManager.onError(getString(R.string.per_app_config_unresolvable))
-                stopEverything()
+                dev.cluvex.zedsecure.core.PerAppLaneState.set(
+                    first.profileId,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneState.Failed,
+                    dev.cluvex.zedsecure.domain.config.LazyLanePolicy.LaneReason.Degraded,
+                    System.currentTimeMillis(),
+                )
+                startLaneEnginesEager(engines.drop(1), then)
             } else {
                 dev.cluvex.zedsecure.core.PerAppLaneState.set(
                     first.profileId,
@@ -3597,17 +3912,22 @@ class ZedVpnService : VpnService() {
             reason,
         )
         LogBus.append("I/PerApp: lazy lane ${engine.kind} stopping ($reason)")
+        // Lane slots only: stopping a lane must never stop the
+        // main or a cross-chain side of the same kind.
         when (engine.kind) {
-            VpnManager.KIND_AETHER -> { outerAether?.stop(); outerAether = null }
-            VpnManager.KIND_LANTERN -> { outerLantern?.stop(); outerLantern = null }
-            VpnManager.KIND_GEPH -> { outerGeph?.stop(); outerGeph = null }
-            VpnManager.KIND_FIREFOX -> { outerFirefox?.shutdown(); outerFirefox = null }
-            VpnManager.KIND_APPS_SCRIPT -> { outerAppsScript?.shutdown(); outerAppsScript = null }
-            VpnManager.KIND_PSIPHON -> { outerPsiphon?.stop(); outerPsiphon = null }
-            VpnManager.KIND_TOR -> { outerTor?.stop(); outerTor = null }
-            VpnManager.KIND_SSH -> { outerSsh?.stop(); outerSsh = null }
-            VpnManager.KIND_DNS_TUNNEL -> { outerDnsTunnel?.stop(); outerDnsTunnel = null }
-            VpnManager.KIND_MASTERDNS -> { outerMasterDns?.stop(); outerMasterDns = null }
+            VpnManager.KIND_AETHER -> {
+                laneAether?.stop(); laneAether = null
+                lanePsiphon?.stop(); lanePsiphon = null
+            }
+            VpnManager.KIND_LANTERN -> { laneLantern?.stop(); laneLantern = null }
+            VpnManager.KIND_GEPH -> { laneGeph?.stop(); laneGeph = null }
+            VpnManager.KIND_FIREFOX -> { laneFirefox?.shutdown(); laneFirefox = null }
+            VpnManager.KIND_APPS_SCRIPT -> { laneAppsScript?.shutdown(); laneAppsScript = null }
+            VpnManager.KIND_PSIPHON -> { lanePsiphon?.stop(); lanePsiphon = null }
+            VpnManager.KIND_TOR -> { laneTor?.stop(); laneTor = null }
+            VpnManager.KIND_SSH -> { laneSsh?.stop(); laneSsh = null }
+            VpnManager.KIND_DNS_TUNNEL -> { laneDnsTunnel?.stop(); laneDnsTunnel = null }
+            VpnManager.KIND_MASTERDNS -> { laneMasterDns?.stop(); laneMasterDns = null }
         }
     }
 
@@ -3631,7 +3951,24 @@ class ZedVpnService : VpnService() {
             override fun toggleLane(profileId: String): Boolean {
                 val engine = lazyLaneEngines.firstOrNull { it.profileId == profileId }
                     ?: run {
-                        LogBus.append("W/PerApp: manual lane toggle for unknown lane $profileId")
+                        val raw = registeredRawLanes[profileId]
+                        val degraded = perAppLanes.firstOrNull {
+                            it.profileId == profileId && it.degraded
+                        }
+                        if (raw != null) {
+                            LogBus.append(
+                                "I/PerApp: raw lane $profileId is eager via injected " +
+                                    "inbound ${raw.inboundTag}@${raw.xrayPort}; nothing to toggle",
+                            )
+                        } else if (degraded != null) {
+                            LogBus.append(
+                                "W/PerApp: lane $profileId is degraded " +
+                                    "(${degraded.degradedReason}); fix the assignment or " +
+                                    "main config and reconnect, nothing to toggle live",
+                            )
+                        } else {
+                            LogBus.append("W/PerApp: manual lane toggle for unknown lane $profileId")
+                        }
                         return false
                     }
                 val state = lazyLaneStates[engine.profileId]
@@ -3659,7 +3996,12 @@ class ZedVpnService : VpnService() {
             }
 
             override fun setLazyEnabled(enabled: Boolean): Boolean {
-                if (lazyLaneEngines.isEmpty()) return false
+                // Raw-only session: lanes are eager/injected either
+                // way, so the toggle applies trivially.
+                if (lazyLaneEngines.isEmpty()) {
+                    return registeredRawLanes.isNotEmpty() ||
+                        perAppLanes.any { it.degraded }
+                }
                 if (!enabled) {
                     LogBus.append(
                         "I/PerApp: on-demand toggled OFF live; starting all waiting lane engines",
@@ -3695,8 +4037,32 @@ class ZedVpnService : VpnService() {
                 }
                 val engine = lazyLaneEngines.firstOrNull { it.profileId == lane.profileId }
                 if (engine == null) {
-                    // Link/custom lanes legitimately have no engine;
-                    // warn once per profile, never per flow.
+                    val raw = registeredRawLanes[lane.profileId]
+                        ?: lane.takeIf { it.rawInjected }
+                    if (raw != null) {
+                        // Registered raw/serverless lane: routed via
+                        // its injected inbound, no lazy engine
+                        // exists or is needed. Log once, never warn.
+                        if (!lazyLaneWarnedNoEngine.add(lane.profileId)) return@forEach
+                        LogBus.append(
+                            "I/PerApp: flow for raw lane ${lane.profileId} (app=$app " +
+                                "outbound=$outbound) routed via injected inbound " +
+                                "${raw.inboundTag}@${raw.xrayPort} (registered, eager)",
+                        )
+                        return@forEach
+                    }
+                    if (lane.degraded) {
+                        // Degraded lane: blocked by design, log
+                        // once with the reason, never a bug warn.
+                        if (!lazyLaneWarnedNoEngine.add(lane.profileId)) return@forEach
+                        LogBus.append(
+                            "W/PerApp: flow for degraded lane ${lane.profileId} (app=$app " +
+                                "outbound=$outbound) blocked reason=${lane.degradedReason}",
+                        )
+                        return@forEach
+                    }
+                    // Neither engine nor raw registration: a real
+                    // registration bug; warn once per profile.
                     if (!lazyLaneWarnedNoEngine.add(lane.profileId)) return@forEach
                     LogBus.append(
                         "W/PerApp: flow for lane ${lane.profileId} (app=$app " +
@@ -3801,6 +4167,7 @@ class ZedVpnService : VpnService() {
         }
         lazyLaneCommandHandler = null
         lazyLaneEngines = emptyList()
+        registeredRawLanes.clear()
         lazyLaneStates.clear()
         lazyLaneLastSeen.clear()
         lazyLaneSince.clear()
@@ -3899,12 +4266,20 @@ class ZedVpnService : VpnService() {
                         if (bridged.compareAndSet(false, true)) onReady(socks.get())
                     },
                     onStopped = { reason ->
-                        if (!isLazyLaneKind(VpnManager.KIND_PSIPHON)) onTunnelFailed(reason)
-                        else LogBus.append("I/PerApp: lazy psiphon lane stopped: $reason")
+                        if (laneInstance || isLazyLaneKind(VpnManager.KIND_PSIPHON)) {
+                            LogBus.append("I/PerApp: psiphon lane stopped: $reason")
+                        } else onTunnelFailed(reason)
                     },
                 )
-                outerPsiphon = c
-                if (!c.start()) { onReady(-1) }
+                if (laneInstance) lanePsiphon = c else outerPsiphon = c
+                if (!c.start()) {
+                    if (laneInstance) {
+                        laneEngineStartFailed(
+                            outer = true, VpnManager.KIND_PSIPHON,
+                            getString(R.string.crosschain_outer_failed), onReady, lane = true,
+                        )
+                    } else onReady(-1)
+                }
             }
             VpnManager.KIND_TOR -> {
                 val bridged = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -3918,21 +4293,44 @@ class ZedVpnService : VpnService() {
                     },
                     onProgress = { pct -> LogBus.append("I/Tor bootstrap $pct%") },
                     onStopped = { reason ->
-                        if (!isLazyLaneKind(VpnManager.KIND_TOR)) onTunnelFailed(reason)
-                        else LogBus.append("I/PerApp: lazy tor lane stopped: $reason")
+                        if (laneInstance || isLazyLaneKind(VpnManager.KIND_TOR)) {
+                            LogBus.append("I/PerApp: tor lane stopped: $reason")
+                        } else onTunnelFailed(reason)
                     },
                     socksPort = torPort,
                     instanceTag = if (laneInstance) "lane" else "",
                 )
-                outerTor = c
-                if (!c.start()) onReady(-1) else armTorBootstrapDeadline(bridged)
+                if (laneInstance) laneTor = c else outerTor = c
+                if (!c.start()) {
+                    if (laneInstance) {
+                        laneEngineStartFailed(
+                            outer = true, VpnManager.KIND_TOR,
+                            getString(R.string.crosschain_outer_failed), onReady, lane = true,
+                        )
+                    } else onReady(-1)
+                } else {
+                    armTorBootstrapDeadline(bridged, lane = laneInstance) {
+                        laneEngineStartFailed(
+                            outer = true, VpnManager.KIND_TOR,
+                            getString(R.string.tor_bootstrap_timeout), onReady, lane = true,
+                        )
+                    }
+                }
             }
             VpnManager.KIND_SSH -> {
                 val p = runCatching {
                     kotlinx.serialization.json.Json.decodeFromString(
                         dev.cluvex.zedsecure.domain.config.SshProfile.serializer(), config,
                     )
-                }.getOrNull() ?: return onReady(-1)
+                }.getOrNull() ?: run {
+                    if (laneInstance) {
+                        laneEngineStartFailed(
+                            outer = true, VpnManager.KIND_SSH,
+                            getString(R.string.config_invalid), onReady, lane = true,
+                        )
+                    } else onReady(-1)
+                    return
+                }
                 scope.launch {
                     val c = SshController(
                         profile = p,
@@ -3941,7 +4339,7 @@ class ZedVpnService : VpnService() {
                         listenPort = if (preferredPort > 0) preferredPort else LocalPorts.SSH,
                         maxListenPort = if (preferredPort > 0) preferredPort else LocalPorts.SSH_MAX,
                     )
-                    outerSsh = c
+                    if (laneInstance) laneSsh = c else outerSsh = c
                     val port = c.start()
                     if (port > 0) {
                         onReady(port)
@@ -3949,32 +4347,49 @@ class ZedVpnService : VpnService() {
                         laneEngineStartFailed(
                             outer = true, VpnManager.KIND_SSH,
                             engineFailed(R.string.crosschain_outer_failed, c.lastError),
-                            onReady,
+                            onReady, lane = laneInstance,
                         )
                     }
                 }
             }
-            VpnManager.KIND_AETHER -> startAetherEngine(config, upstreamPort = null, tcpOnlyUpstream = false, outer = true, preferredPort = preferredPort, instanceTag = if (laneInstance) "lane" else "", onReady = onReady)
-            VpnManager.KIND_LANTERN -> startLanternEngine(outer = true, serverTag = lanternTagOf(config), preferredPort = preferredPort, instanceTag = if (laneInstance) "lane" else "", onReady = onReady)
-            VpnManager.KIND_GEPH -> startGephEngine(outer = true, configJson = config, preferredPort = preferredPort, instanceTag = if (laneInstance) "lane" else "", onReady = onReady)
-            VpnManager.KIND_FIREFOX -> startFirefoxEngine(outer = true, configJson = config, upstreamPort = null, preferredPort = preferredPort, onReady = onReady)
-            VpnManager.KIND_APPS_SCRIPT -> startAppsScriptEngine(outer = true, configJson = config, preferredPort = preferredPort, onReady = onReady)
+            VpnManager.KIND_AETHER -> startAetherEngine(config, upstreamPort = null, tcpOnlyUpstream = false, outer = true, preferredPort = preferredPort, instanceTag = if (laneInstance) "lane" else "", laneInstance = laneInstance, onReady = onReady)
+            VpnManager.KIND_LANTERN -> startLanternEngine(outer = true, serverTag = lanternTagOf(config), preferredPort = preferredPort, instanceTag = if (laneInstance) "lane" else "", laneInstance = laneInstance, onReady = onReady)
+            VpnManager.KIND_GEPH -> startGephEngine(outer = true, configJson = config, preferredPort = preferredPort, instanceTag = if (laneInstance) "lane" else "", laneInstance = laneInstance, onReady = onReady)
+            VpnManager.KIND_FIREFOX -> startFirefoxEngine(outer = true, configJson = config, upstreamPort = null, preferredPort = preferredPort, laneInstance = laneInstance, onReady = onReady)
+            VpnManager.KIND_APPS_SCRIPT -> startAppsScriptEngine(outer = true, configJson = config, preferredPort = preferredPort, laneInstance = laneInstance, onReady = onReady)
             VpnManager.KIND_DNS_TUNNEL -> {
                 val p = runCatching {
                     kotlinx.serialization.json.Json.decodeFromString(
                         dev.cluvex.zedsecure.domain.config.DnsTunnelProfile.serializer(), config,
                     )
-                }.getOrNull() ?: return onReady(-1)
+                }.getOrNull() ?: run {
+                    if (laneInstance) {
+                        laneEngineStartFailed(
+                            outer = true, VpnManager.KIND_DNS_TUNNEL,
+                            getString(R.string.config_invalid), onReady, lane = true,
+                        )
+                    } else onReady(-1)
+                    return
+                }
                 scope.launch {
                     val c = DnsTunnelController(
                         p,
                         listenPort = if (preferredPort > 0) preferredPort else LocalPorts.DNS_TUNNEL,
                         maxListenPort = if (preferredPort > 0) preferredPort else LocalPorts.DNS_TUNNEL_MAX,
                         nativeLibDir = java.io.File(applicationInfo.nativeLibraryDir),
-                        workDir = java.io.File(filesDir, "dnscore"),
+                        // Lane work dir separate from main/chain.
+                        workDir = java.io.File(
+                            filesDir, if (laneInstance) "dnscore-lane" else "dnscore",
+                        ),
                     )
-                    outerDnsTunnel = c
-                    onReady(c.start())
+                    if (laneInstance) laneDnsTunnel = c else outerDnsTunnel = c
+                    val port = c.start()
+                    if (port > 0) onReady(port)
+                    else laneEngineStartFailed(
+                        outer = true, VpnManager.KIND_DNS_TUNNEL,
+                        engineFailed(R.string.crosschain_outer_failed, c.lastError),
+                        onReady, lane = laneInstance,
+                    )
                 }
             }
 
@@ -3983,14 +4398,22 @@ class ZedVpnService : VpnService() {
                     kotlinx.serialization.json.Json.decodeFromString(
                         dev.cluvex.zedsecure.domain.config.MasterDnsProfile.serializer(), config,
                     )
-                }.getOrNull() ?: return onReady(-1)
+                }.getOrNull() ?: run {
+                    if (laneInstance) {
+                        laneEngineStartFailed(
+                            outer = true, VpnManager.KIND_MASTERDNS,
+                            getString(R.string.config_invalid), onReady, lane = true,
+                        )
+                    } else onReady(-1)
+                    return
+                }
                 scope.launch {
                     val c = MasterDnsController(
                         profile, filesDir,
                         listenPort = if (preferredPort > 0) preferredPort else LocalPorts.MASTER_DNS,
                         maxListenPort = if (preferredPort > 0) preferredPort else LocalPorts.MASTER_DNS_MAX,
                     )
-                    outerMasterDns = c
+                    if (laneInstance) laneMasterDns = c else outerMasterDns = c
                     val port = c.startWithAutoMethod(
                         MASTERDNS_IDLE_TIMEOUT_MS, MASTERDNS_MAX_WAIT_MS,
                     )
@@ -3999,7 +4422,7 @@ class ZedVpnService : VpnService() {
                     } else if (!c.stopped) {
                         laneEngineStartFailed(
                             outer = true, VpnManager.KIND_MASTERDNS,
-                            masterDnsError(c), onReady,
+                            masterDnsError(c), onReady, lane = laneInstance,
                         )
                     } else {
                         onReady(-1)

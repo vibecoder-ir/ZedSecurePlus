@@ -102,6 +102,18 @@ interface Platform {
     /** TLS handshake to googleIp:443 with SNI; ms or -1. Blocking. */
     fun testSni(googleIp: String, sni: String): Long = -1
 
+    /**
+     * In-app Apps Script / MasterHttpRelay deployment test: one
+     * real fronted round trip (MHR: small example.com fetch),
+     * reporting the exact HTTP status. Blocking; IO thread only.
+     */
+    fun testAppsScript(
+        profile: dev.cluvex.zedsecure.domain.config.AppsScriptProfile,
+    ): dev.cluvex.zedsecure.domain.config.AppsScriptTestResult =
+        dev.cluvex.zedsecure.domain.config.AppsScriptTestResult(
+            ok = false, message = "تست دیپلوی روی این پلتفرم پشتیبانی نمی‌شود.",
+        )
+
     fun liveStats(): LiveStats = LiveStats()
 
     val isComputer: Boolean get() = false

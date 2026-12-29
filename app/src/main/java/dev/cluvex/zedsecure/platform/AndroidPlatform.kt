@@ -386,6 +386,25 @@ class AndroidPlatform(
         }.getOrDefault(-1L)
     }
 
+    override fun testAppsScript(
+        profile: dev.cluvex.zedsecure.domain.config.AppsScriptProfile,
+    ): dev.cluvex.zedsecure.domain.config.AppsScriptTestResult {
+        // Throwaway controller, no listeners: testOnce runs the
+        // same fronted round trip the engine ping uses, with
+        // sockets protected from our own TUN when the VPN is up.
+        val controller = dev.cluvex.zedsecure.core.AppsScriptController(
+            context = context,
+            protectSocket = { socket ->
+                dev.cluvex.zedsecure.core.VpnSocketGuard.protect(socket)
+            },
+        )
+        return try {
+            controller.testOnce(profile)
+        } finally {
+            controller.shutdown()
+        }
+    }
+
     private val scanner by lazy {
         dev.cluvex.zedsecure.scan.NativeScanBackend.create(
             load = { System.loadLibrary("zedscan") },

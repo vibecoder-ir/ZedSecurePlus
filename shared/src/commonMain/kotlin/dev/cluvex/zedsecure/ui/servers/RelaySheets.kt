@@ -40,6 +40,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.cluvex.zedsecure.data.config.ConfigRepository
 import dev.cluvex.zedsecure.domain.config.AppsScriptProfile
+import dev.cluvex.zedsecure.domain.config.AppsScriptTestResult
+import dev.cluvex.zedsecure.domain.config.MHR_403_GUIDANCE_FA
 import dev.cluvex.zedsecure.domain.config.MitmDomainFronting
 import dev.cluvex.zedsecure.domain.config.PersonalCaKind
 import dev.cluvex.zedsecure.shared.resources.Res
@@ -104,6 +106,8 @@ fun AppsScriptSheet(
     var splitMode by remember { mutableStateOf(initial?.appSplitMode ?: AppsScriptProfile.SPLIT_ALL) }
     var splitPackages by remember { mutableStateOf(initial?.appSplitPackages ?: emptyList()) }
     var showAppPicker by remember { mutableStateOf(false) }
+    var mhrTesting by remember { mutableStateOf(false) }
+    var mhrTestResult by remember { mutableStateOf<AppsScriptTestResult?>(null) }
     var installedApps by remember { mutableStateOf<List<dev.cluvex.zedsecure.ui.platform.InstalledApp>>(emptyList()) }
 
     val draft = AppsScriptProfile(
@@ -195,10 +199,89 @@ fun AppsScriptSheet(
             ) { Text(stringResource(Res.string.apps_script_import_apply)) }
             RelayField(scriptUrl, Res.string.apps_script_url, stringResource(Res.string.apps_script_url_hint)) {
                 scriptUrl = it
+                mhrTestResult = null
             }
-            RelayField(authKey, Res.string.apps_script_key) { authKey = it }
+            RelayField(authKey, Res.string.apps_script_key) {
+                authKey = it
+                mhrTestResult = null
+            }
             RelayField(frontDomain, Res.string.apps_script_front, AppsScriptProfile.DEFAULT_FRONT) {
                 frontDomain = it
+            }
+            // In-app MHR deployment test: one real small fetch
+            // through the fronted exec URL, exact HTTP status
+            // shown (never a vague ok/fail), with the Persian
+            // Anyone / Execute-as-Me / Deployment-ID guidance on
+            // an exact 403.
+            if (kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY) {
+                OutlinedButton(
+                    enabled = draft.isValid && !mhrTesting,
+                    onClick = {
+                        mhrTesting = true
+                        mhrTestResult = null
+                        val toTest = draft
+                        scope.launch {
+                            mhrTestResult = withContext(Dispatchers.IO) {
+                                runCatching { platform.testAppsScript(toTest) }
+                                    .getOrElse {
+                                        AppsScriptTestResult(
+                                            ok = false,
+                                            message = it.message ?: it.javaClass.simpleName,
+                                        )
+                                    }
+                            }
+                            mhrTesting = false
+                        }
+                    },
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                ) {
+                    Text(
+                        stringResource(
+                            if (mhrTesting) Res.string.mhr_deployment_testing
+                            else Res.string.mhr_deployment_test,
+                        ),
+                    )
+                }
+                mhrTestResult?.let { result ->
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (result.ok) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.errorContainer
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                buildString {
+                                    append(if (result.ok) "✅ " else "❌ ")
+                                    append("HTTP ").append(result.httpStatus?.toString() ?: "—")
+                                    result.relayStatus?.let { append(" · s=").append(it) }
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                result.message,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            if (result.isForbidden &&
+                                MHR_403_GUIDANCE_FA !in result.message
+                            ) {
+                                Text(
+                                    MHR_403_GUIDANCE_FA,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+                }
             }
             PickerField(
                 label = stringResource(Res.string.apps_script_mode),

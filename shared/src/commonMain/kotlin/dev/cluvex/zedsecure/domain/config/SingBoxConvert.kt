@@ -184,7 +184,11 @@ object SingBoxConvert {
             Protocol.VLESS -> buildJsonObject {
                 head("vless", tag, s)
                 put("uuid", s.userId)
-                s.flow?.trim()?.lowercase()?.takeIf { it in VISION_FLOWS }?.let { put("flow", "xtls-rprx-vision") }
+                // Vision is TCP/raw-only: XHTTP+flow never connects.
+                if (s.transport.network.trim().lowercase() in setOf("tcp", "raw", "")) {
+                    s.flow?.trim()?.lowercase()?.takeIf { it in VISION_FLOWS }
+                        ?.let { put("flow", "xtls-rprx-vision") }
+                }
                 tls(s, pqTlsPreference)
                 transport(s)
             }

@@ -391,6 +391,7 @@
     <string name="per_app_lane_reason_manual_stop">دستی متوقف شد. برای اجرای دوباره «همین حالا شروع کن» را بزن.</string>
     <string name="per_app_lane_reason_running">در حال اجراست.</string>
     <string name="per_app_lane_reason_eager">در حال اجراست (هنگام اتصال شروع شد).</string>
+    <string name="per_app_lane_reason_degraded">این کانفیگ اختصاصی کنار کانفیگ اصلی اجرا نمی‌شود (موتور یکسان، موتور اختصاصی تکراری یا کانفیگ حذف‌شده)، پس فقط اپ‌های خودش مسدود می‌مانند؛ کانفیگ اصلی و بقیهٔ کانفیگ‌های اختصاصی کار می‌کنند. کانفیگ اختصاصی یا اصلی را عوض کن و دوباره وصل شو.</string>
     <string name="per_app_selected">%1$d مورد انتخاب شد</string>
     <string name="per_app_bulk">انتخاب</string>
     <string name="per_app_select_all">انتخاب همهٔ موارد نمایش‌داده‌شده</string>
@@ -2574,6 +2575,8 @@
     <string name="mhr_custom_sni">افزودن SNI سفارشی</string>
     <string name="mhr_add">افزودن</string>
     <string name="mhr_test">تست</string>
+    <string name="mhr_deployment_test">تست دیپلوی (فچ واقعی)</string>
+    <string name="mhr_deployment_testing">در حال تست دیپلوی…</string>
     <string name="mhr_test_all">تست همه</string>
     <string name="mhr_advanced">پیشرفته</string>
     <string name="mhr_verify_tls">بررسی TLS بالادست</string>

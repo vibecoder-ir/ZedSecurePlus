@@ -438,6 +438,7 @@
     <string name="per_app_lane_reason_manual_stop">Stopped manually. Tap Start now to run it again.</string>
     <string name="per_app_lane_reason_running">Running.</string>
     <string name="per_app_lane_reason_eager">Running (started at connect time).</string>
+    <string name="per_app_lane_reason_degraded">This lane cannot run beside the main config (same engine, duplicate lane engine, or deleted config), so only its apps stay blocked; the main config and other lanes keep working. Change the lane or main config, then reconnect.</string>
     <string name="per_app_selected">%1$d selected</string>
     <string name="per_app_bulk">Selection</string>
     <string name="per_app_select_all">Select all shown</string>
@@ -2604,6 +2605,8 @@
     <string name="mhr_custom_sni">Add custom SNI</string>
     <string name="mhr_add">Add</string>
     <string name="mhr_test">Test</string>
+    <string name="mhr_deployment_test">Test deployment (real fetch)</string>
+    <string name="mhr_deployment_testing">Testing deployment…</string>
     <string name="mhr_test_all">Test all</string>
     <string name="mhr_advanced">Advanced</string>
     <string name="mhr_verify_tls">Verify upstream TLS</string>

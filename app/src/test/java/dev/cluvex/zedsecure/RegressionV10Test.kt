@@ -51,16 +51,21 @@ class RegressionV10Test {
         )
         assertEquals("predefined", dnsRules[0]["action"]!!.jsonPrimitive.content)
         assertEquals("NOERROR", dnsRules[0]["rcode"]!!.jsonPrimitive.content)
-        // Cloudflare server dials the pinned 1.1.1.1 with the hostname
-        // as TLS server_name.
+        // v22: the per-app front's own resolver is plain UDP DNS
+        // to 1.1.1.1 detouring via the default lane — no
+        // cloudflare-dns DoH dial to die EOF 1.1.1.1:443 through
+        // a Serverless main/lane. AAAA suppression above is the
+        // front dns.rules, unchanged.
+        assertFalse(json.contains(AdultBlock.CLOUDFLARE_DOH_HOST))
         val servers = dns["servers"]!!.jsonArray.map { it.jsonObject }
-        val dohServer = servers.first {
+        val plainServer = servers.first {
             it["tag"]?.jsonPrimitive?.contentOrNull == AdultBlock.SINGBOX_DNS_TAG
         }
-        assertEquals("1.1.1.1", dohServer["server"]!!.jsonPrimitive.content)
+        assertEquals("udp", plainServer["type"]!!.jsonPrimitive.content)
+        assertEquals("1.1.1.1", plainServer["server"]!!.jsonPrimitive.content)
         assertEquals(
-            AdultBlock.CLOUDFLARE_DOH_HOST,
-            dohServer["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content,
+            PerAppFront.DEFAULT_TAG,
+            plainServer["detour"]!!.jsonPrimitive.content,
         )
 
         val rules = rulesOf(root)

@@ -149,6 +149,9 @@ class StartPlanner(context: Context) {
             chainKinds = aetherChain?.let {
                 setOf(engineKindOf(it.inner.unsealed()), engineKindOf(it.outer.unsealed()))
             } ?: emptySet(),
+            chainProfiles = aetherChain?.let {
+                listOf(it.inner.unsealed(), it.outer.unsealed())
+            } ?: emptyList(),
         )) {
             is LanePlan.Failure -> {
                 LogBus.append(
@@ -222,6 +225,29 @@ class StartPlanner(context: Context) {
             "I/Start: planning kind=$kind serverless=${profile.isServerless} " +
                 "custom=${profile.isCustom} lanes=${activeLanes.size} proxyOnly=$proxyOnly",
         )
+        // Lane engine configs first: one lane whose engine config
+        // cannot build (missing Geph secret / Firefox session / ...)
+        // degrades that lane alone (blocked inbound, log + status)
+        // instead of failing the whole start. Marking it degraded
+        // before the main config is built bakes the blocked rule.
+        val laneEngineList = if (proxyOnly || activeLanes.isEmpty()) emptyList()
+            else laneEngines(activeLanes)
+        if (!proxyOnly && activeLanes.isNotEmpty()) {
+            val builtIds = laneEngineList.map { it.profileId }.toSet()
+            activeLanes = activeLanes.map { lane ->
+                val p = configRepository.profile(lane.profileId)?.unsealed()
+                if (!lane.degraded && p != null &&
+                    engineKindOf(p) in ENGINE_LANE_KINDS &&
+                    lane.profileId !in builtIds
+                ) {
+                    LogBus.append(
+                        "E/PerApp: lane ${lane.profileId} degraded reason=engine-config-failed " +
+                            "(assigned apps blocked on their lane, main and other lanes unaffected)",
+                    )
+                    lane.copy(degraded = true, degradedReason = "engine-config-failed")
+                } else lane
+            }
+        }
         val configJson = try {
             when {
                 aetherChain != null -> buildCrossChainWrapper(aetherChain.inner, aetherChain.outer)
@@ -239,13 +265,6 @@ class StartPlanner(context: Context) {
             "I/Start: config built kind=$kind serverless=${profile.isServerless} " +
                 "bytes=${configJson.length} lanes=${activeLanes.size}",
         )
-        val laneEngineList = if (proxyOnly || activeLanes.isEmpty()) emptyList()
-            else try {
-                laneEngines()
-            } catch (e: Exception) {
-                LogBus.append("E/PerApp: lane engine config failed: ${e.message}")
-                return Plan.Failure(messageFor(e))
-            }
         dev.cluvex.zedsecure.domain.config.ImportedListeners.report(profile)
         return Plan.Start(
             configJson = configJson,
@@ -287,16 +306,24 @@ class StartPlanner(context: Context) {
      * the sing-box TUN front routes unassigned apps to the default
      * Xray inbound (main config, or engine front dialing the main
      * engine's SOCKS) and assigned apps to their lane inbounds.
-     * Only system-VPN-only mains (OpenConnect, system IKEv2) and
-     * lane profiles that cannot run as a lane fail closed with a
-     * visible reason instead of silently sending the assigned apps
-     * through the main config.
+     * Only system-VPN-only mains (OpenConnect, system IKEv2) fail
+     * the whole plan. A lane that cannot run (same engine as a
+     * cross-chain side with no separate instance, duplicate lane
+     * engine, deleted/unresolvable profile) degrades ALONE: it
+     * stays in the plan as a blocked fail-closed lane (log +
+     * PerAppLaneState Failed/Degraded) while the main config and
+     * every other lane proceed. Same-engine main+lane runs where
+     * a separate instance/port/identity exists (see
+     * [SEPARATE_INSTANCE_LANE_KINDS]: lane controller slot, lane
+     * engine port, instanceTag state dir) — e.g. cross-chain
+     * [xray, aether] + aether lane.
      */
     fun lanePlan(
         profile: VpnProfile,
         kind: String,
         aetherChained: Boolean,
         chainKinds: Set<String> = emptySet(),
+        chainProfiles: List<VpnProfile> = emptyList(),
     ): LanePlan {
         val assignments = settingsRepository.settings.value.perAppAssignments
             .filterKeys { it != appContext.packageName }
@@ -308,57 +335,151 @@ class StartPlanner(context: Context) {
         if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) {
             return LanePlan.Failure(appContext.getString(R.string.per_app_config_needs_android10))
         }
-        val resolvable = assignments.filterValues { id ->
-            val p = configRepository.profile(id)?.unsealed()
-            p?.linkServer != null || p?.isCustom == true ||
+        // Per-lane degradation, never whole-plan failure: a lane
+        // that cannot run stays as a blocked lane (see Lane.degraded).
+        val degradedReasons = mutableMapOf<String, String>()
+        fun degrade(profileId: String, reason: String) {
+            if (profileId !in degradedReasons) {
+                degradedReasons[profileId] = reason
+                LogBus.append(
+                    "E/PerApp: lane $profileId degraded reason=$reason " +
+                        "packages=${assignments.filterValues { it == profileId }.keys} " +
+                        "(assigned apps blocked on their lane, main and other lanes unaffected)",
+                )
+            }
+        }
+        val profileIds = assignments.values.distinct().sorted()
+        val profilesById = profileIds.associateWith {
+            configRepository.profile(it)?.unsealed()
+        }
+        val engineKindById = mutableMapOf<String, String>()
+        for (id in profileIds) {
+            val p = profilesById[id]
+            val resolvable = p?.linkServer != null || p?.isCustom == true ||
                 (p != null && engineKindOf(p) in ENGINE_LANE_KINDS)
+            if (!resolvable) {
+                degrade(id, "unresolvable:${p?.engineLabel ?: "deleted"}")
+            } else if (p != null && engineKindOf(p) in ENGINE_LANE_KINDS) {
+                engineKindById[id] = engineKindOf(p)
+            }
         }
-        // One lane engine per kind: controllers/config paths are
-        // per-kind singletons, a second same-kind engine would
-        // clobber the first. Fail closed with a visible reason.
-        val engineKinds = resolvable.values.distinct().mapNotNull { id ->
-            configRepository.profile(id)?.unsealed()
-                ?.let { engineKindOf(it) }
-                ?.takeIf { it in ENGINE_LANE_KINDS }
+        // One lane engine per kind: one lane controller slot and
+        // one instanceTag state dir per kind, so a second same-kind
+        // lane would clobber the first. First (profileId order)
+        // wins; the rest degrade alone.
+        val seenEngineKinds = mutableSetOf<String>()
+        for (id in profileIds) {
+            val laneKind = engineKindById[id] ?: continue
+            if (id in degradedReasons) continue
+            if (!seenEngineKinds.add(laneKind)) {
+                degrade(id, "duplicate-engine:$laneKind")
+            }
         }
-        if (engineKinds.size != engineKinds.distinct().size) {
-            LogBus.append("E/PerApp: two lane profiles share one engine kind: $engineKinds")
-            return LanePlan.Failure(appContext.getString(R.string.per_app_config_unresolvable))
-        }
-        // Cross-chain main: its inner/outer engines occupy the same
-        // outer/inner controller slots a lane engine would use, so a
-        // lane of either kind would clobber the chain. Fail closed.
-        // (Plain engine main + same-kind lane is fine: main and lane
-        // use separate controller instances and, where state files
-        // would collide, separate instance directories.)
-        if (kind == VpnManager.KIND_CROSS_CHAIN || aetherChained) {
-            val chainKinds = chainKinds.ifEmpty {
+        // Cross-chain main: a lane of either side's kind runs on
+        // its own lane slot/port/instance dir where that exists
+        // ([xray, aether] + aether lane included); kinds with a
+        // native singleton (MasterDNS) or a shared identity
+        // (Firefox same account) degrade that lane alone.
+        var effectiveChainProfiles = chainProfiles
+        val effectiveChainKinds = if (kind == VpnManager.KIND_CROSS_CHAIN || aetherChained) {
+            chainKinds.ifEmpty {
                 runCatching {
                     val (inner, outer) = configRepository.crossChainMembers(profile)
+                    if (effectiveChainProfiles.isEmpty()) {
+                        effectiveChainProfiles = listOf(inner.unsealed(), outer.unsealed())
+                    }
                     setOf(engineKindOf(inner.unsealed()), engineKindOf(outer.unsealed()))
                 }.getOrDefault(emptySet())
             }
-            val clash = engineKinds.firstOrNull { it in chainKinds }
-            if (clash != null) {
-                LogBus.append("E/PerApp: lane engine kind=$clash clashes with cross-chain main $chainKinds")
-                return LanePlan.Failure(appContext.getString(R.string.per_app_config_same_engine))
+        } else emptySet()
+        for (id in profileIds) {
+            if (id in degradedReasons) continue
+            val laneKind = engineKindById[id] ?: continue
+            val laneProfile = profilesById[id] ?: continue
+            when {
+                laneKind in effectiveChainKinds &&
+                    laneKind in SEPARATE_INSTANCE_LANE_KINDS -> LogBus.append(
+                    "I/PerApp: lane $id kind=$laneKind shares engine with cross-chain main " +
+                        "$effectiveChainKinds; running separate lane instance " +
+                        "(lane slot, lane engine port, instanceTag=lane state)",
+                )
+                laneKind in effectiveChainKinds && laneKind == VpnManager.KIND_FIREFOX &&
+                    effectiveChainProfiles.isNotEmpty() &&
+                    effectiveChainProfiles
+                        .filter { engineKindOf(it) == VpnManager.KIND_FIREFOX }
+                        .all { it.subscriptionId != laneProfile.subscriptionId } ->
+                    LogBus.append(
+                        "I/PerApp: lane $id kind=firefox shares engine with cross-chain main " +
+                            "but a different account; running separate lane instance",
+                    )
+                laneKind in effectiveChainKinds ->
+                    degrade(id, "same-engine-as-chain:$laneKind")
+                // Plain engine main + same-kind lane: separate lane
+                // slot/port/instance dir, except the MasterDNS
+                // native singleton and a Firefox lane on the main's
+                // own account (shared token refresh identity).
+                laneKind == kind && laneKind == VpnManager.KIND_MASTERDNS ->
+                    degrade(id, "same-engine-as-main:$laneKind")
+                laneKind == kind && laneKind == VpnManager.KIND_FIREFOX &&
+                    laneProfile.subscriptionId == profile.subscriptionId ->
+                    degrade(id, "same-engine-as-main:$laneKind")
             }
         }
-        if (resolvable.size < assignments.size) {
-            val bad = assignments.filterKeys { it !in resolvable }
-            LogBus.append(
-                "E/PerApp: assigned config type cannot run as a lane (needs standard link or custom JSON): " +
-                    bad.entries.joinToString { it.key + "->" + (configRepository.profile(it.value)?.engineLabel ?: "deleted") },
-            )
-            return LanePlan.Failure(appContext.getString(R.string.per_app_config_unresolvable))
+        // Serverless/MITM lane profiles keep their own DNS like a
+        // Serverless main: mark them so the sing-box front/main
+        // never DoH-hijacks their apps' DNS (EOF 1.1.1.1:443).
+        // Raw/link lanes (no engine kind) are marked rawInjected:
+        // the service registers them eager via the lane inbound
+        // injected into the main/front Xray config, instead of
+        // leaving them unregistered for the lazy watcher to warn
+        // "no lazy engine registered" on their first flow while
+        // the front routes them at that SOCKS port. Geph/Firefox
+        // main + raw lane (8aa8) takes exactly this path: the
+        // engine front carries the injected inbound and
+        // registerRawLanes registers it eager in both lazy modes.
+        val serverlessLaneIds = mutableSetOf<String>()
+        val rawInjectedLaneIds = mutableSetOf<String>()
+        for (id in profileIds) {
+            if (id in degradedReasons) continue
+            val p = profilesById[id] ?: continue
+            if (p.isCustom && p.rawPayload()?.let {
+                    dev.cluvex.zedsecure.domain.config.CustomConfig.isMitmOrServerless(it)
+                } == true
+            ) {
+                serverlessLaneIds += id
+            }
+            if (engineKindOf(p) !in ENGINE_LANE_KINDS &&
+                (p.linkServer != null || p.isCustom)
+            ) {
+                rawInjectedLaneIds += id
+            }
         }
-        return LanePlan.Ok(PerAppFront.lanes(resolvable))
+        if (serverlessLaneIds.isNotEmpty()) {
+            LogBus.append(
+                "I/PerAppDns: stage=serverless-lane own-dns-kept lanes=$serverlessLaneIds",
+            )
+        }
+        if (rawInjectedLaneIds.isNotEmpty()) {
+            LogBus.append(
+                "I/PerApp: raw lanes registered via injected inbound: $rawInjectedLaneIds",
+            )
+        }
+        if (degradedReasons.isNotEmpty()) {
+            LogBus.append(
+                "W/PerApp: degraded lanes (blocked, rest of plan proceeds): $degradedReasons",
+            )
+        }
+        return LanePlan.Ok(
+            PerAppFront.lanes(
+                assignments, serverlessLaneIds, rawInjectedLaneIds, degradedReasons,
+            ),
+        )
     }
 
     /**
      * Lane resolution for a CMD_START whose config was planned
      * elsewhere (UI/tile): same active profile + settings the planner
-     * saw, [kind] as handed to the service. Fail-closed like [plan].
+     * saw, [kind] as handed to the service. Degrades per lane like [plan].
      */
     fun lanesForStart(kind: String): LanePlan {
         if (settingsRepository.settings.value.perAppAssignments
@@ -381,30 +502,42 @@ class StartPlanner(context: Context) {
             chainKinds = chained?.let {
                 setOf(engineKindOf(it.inner.unsealed()), engineKindOf(it.outer.unsealed()))
             } ?: emptySet(),
+            chainProfiles = chained?.let {
+                listOf(it.inner.unsealed(), it.outer.unsealed())
+            } ?: emptyList(),
         )
     }
 
-    /** Lane engines for the current assignments (empty when every
-     *  lane is a link/custom profile baked into the main config). */
-    fun laneEngines(): List<LaneEngine> {
-        val assignments = settingsRepository.settings.value.perAppAssignments
-            .filterKeys { it != appContext.packageName }
-        if (assignments.isEmpty()) return emptyList()
-        return PerAppFront.lanes(assignments).mapNotNull { lane ->
+    /** Lane engines for [lanes] (empty when every lane is a
+     *  link/custom profile baked into the main config). Degraded
+     *  lanes get no engine; a lane whose engine config cannot
+     *  build is dropped alone (log here, blocked status from the
+     *  caller/service) — never a whole-plan failure. Callers must
+     *  pass the planned lanes: recomputing from assignments would
+     *  resurrect degraded/clashing lanes on the CMD_START path. */
+    fun laneEngines(lanes: List<PerAppFront.Lane> = activeLanes): List<LaneEngine> {
+        return lanes.filterNot { it.degraded }.mapNotNull { lane ->
             val profile = configRepository.profile(lane.profileId)?.unsealed()
                 ?: return@mapNotNull null
             val kind = engineKindOf(profile)
             if (kind !in ENGINE_LANE_KINDS) return@mapNotNull null
-            LaneEngine(
-                profileId = lane.profileId,
-                kind = kind,
-                configJson = engineConfigOf(
-                    profile,
-                    socksPortOverride = lane.enginePort,
-                    instanceTag = "lane",
-                ),
-                port = lane.enginePort,
-            )
+            runCatching {
+                LaneEngine(
+                    profileId = lane.profileId,
+                    kind = kind,
+                    configJson = engineConfigOf(
+                        profile,
+                        socksPortOverride = lane.enginePort,
+                        instanceTag = "lane",
+                    ),
+                    port = lane.enginePort,
+                )
+            }.onFailure {
+                LogBus.append(
+                    "E/PerApp: lane ${lane.profileId} kind=$kind engine config failed: " +
+                        "${it.message} (lane degraded alone, main and other lanes unaffected)",
+                )
+            }.getOrNull()
         }
     }
 
@@ -806,21 +939,30 @@ class StartPlanner(context: Context) {
         val rulesets = RoutingMigration.effectiveRulesets(this)
         val lanes = if (carrier) emptyList() else activeLanes
         val ruleOutbounds = configRepository.resolveRuleOutbounds(rulesets) +
-            lanes.mapNotNull { lane ->
-                configRepository.profile(lane.profileId)?.linkServer
+            lanes.filterNot { it.degraded }.mapNotNull { lane ->
+                // Unsealed, like lanePlan: a sealed lane profile
+                // must still bake its outbound, or its injected
+                // lane inbound routes to a missing/dead outbound.
+                configRepository.profile(lane.profileId)?.unsealed()?.linkServer
                     ?.let { "profile:${lane.profileId}" to it }
             }.toMap()
         val ruleGroups = if (carrier) emptyMap() else configRepository.resolveRuleGroups(rulesets, autoSelectExcludedCountries.toSet())
         val hosts = if (resolveFor != null && outboundDomainResolve != OutboundDomainResolve.DoNotResolve) {
             resolveServerHosts(physicalServersOf(resolveFor) + ruleOutbounds.values, preferIpv6)
         } else emptyMap()
-        val customRuleOutbounds = lanes.mapNotNull { lane ->
-            val p = configRepository.profile(lane.profileId)
+        val customRuleOutbounds = lanes.filterNot { it.degraded }.mapNotNull { lane ->
+            // Unsealed, like lanePlan (see ruleOutbounds above):
+            // a sealed raw/serverless lane still registers its
+            // outbound beside the injected lane inbound.
+            val p = configRepository.profile(lane.profileId)?.unsealed()
             if (p?.isCustom == true) p.rawPayload()?.let { "profile:${lane.profileId}" to it } else null
         }.toMap()
         val laneSocks = lanes.mapNotNull { lane ->
             val p = configRepository.profile(lane.profileId)?.unsealed()
-            if (p != null && engineKindOf(p) in ENGINE_LANE_KINDS) {
+            // Degraded lane: dead lane-engine SOCKS outbound behind
+            // its blocked inbound rule — fail closed, never the
+            // builder's "proxy" fallback to the main config.
+            if (lane.degraded || (p != null && engineKindOf(p) in ENGINE_LANE_KINDS)) {
                 "profile:${lane.profileId}" to
                     XrayJsonBuilder.LaneSocks(lane.enginePort)
             } else null
@@ -839,7 +981,10 @@ class StartPlanner(context: Context) {
             if (carrier) it.copy(lan = null, appendHttpProxy = false)
             else it.copy(
                 appInbounds = lanes.map { lane ->
-                    XrayJsonBuilder.AppInbound(lane.inboundTag, lane.xrayPort, "profile:${lane.profileId}")
+                    XrayJsonBuilder.AppInbound(
+                        lane.inboundTag, lane.xrayPort, "profile:${lane.profileId}",
+                        blocked = lane.degraded,
+                    )
                 },
             )
         }
@@ -926,6 +1071,27 @@ class StartPlanner(context: Context) {
             VpnManager.KIND_SSH,
             VpnManager.KIND_DNS_TUNNEL,
             VpnManager.KIND_MASTERDNS,
+        )
+
+        /** Lane kinds that can run beside a main/cross-chain side
+         *  of the same kind: dedicated lane controller slot in
+         *  ZedVpnService, deterministic lane engine port, and
+         *  instanceTag=lane state (aether-lane / lantern-lane /
+         *  tunnel-lane / tor-lane / psiphon-lane dirs, dnscore-lane
+         *  work dir; SSH/Apps Script are in-memory per instance).
+         *  MasterDNS is a native singleton and Firefox shares a
+         *  token-refresh identity per account, so those clash
+         *  lanes degrade alone instead (Firefox with a different
+         *  account than the chain side is allowed in lanePlan). */
+        val SEPARATE_INSTANCE_LANE_KINDS = setOf(
+            VpnManager.KIND_AETHER,
+            VpnManager.KIND_LANTERN,
+            VpnManager.KIND_GEPH,
+            VpnManager.KIND_APPS_SCRIPT,
+            VpnManager.KIND_PSIPHON,
+            VpnManager.KIND_TOR,
+            VpnManager.KIND_SSH,
+            VpnManager.KIND_DNS_TUNNEL,
         )
 
         val PROXY_ENGINES = setOf(

@@ -39,15 +39,19 @@ class RegressionV21MhrTest {
     }
 
     @Test fun pingParsesJsonAndChecksOkAndError() {
+        // v22: MHR ping is a real example.com fetch judged on
+        // s/e (no ok/t); Zyrln keeps its tunnel ping ok check.
         val ping = controller.substring(
-            controller.indexOf("stage=ping skipped"),
-            controller.indexOf("stage=ping FAILED"),
+            controller.indexOf("private fun pingOnce"),
+            controller.indexOf("fun testOnce"),
         )
-        assertTrue(ping.contains("parseRelayJson(reply)"))
+        assertTrue(ping.contains("https://example.com/"))
         assertTrue(ping.contains("""optString("e")"""))
-        assertTrue(ping.contains("""optBoolean("ok")"""))
-        // Success is logged only after those checks.
-        assertTrue(ping.indexOf("parseRelayJson(reply)") < ping.indexOf("stage=ping ok"))
+        assertTrue(ping.contains("""optInt("s", 0)"""))
+        assertTrue(ping.contains("status !in 200..399"))
+        assertTrue(ping.contains("""optBoolean("ok")""")) // Zyrln branch
+        // Success summary is built only after those checks.
+        assertTrue(ping.indexOf("parseRelayJson(reply)") < ping.indexOf("return \"http="))
     }
 
     @Test fun sniCandidatesFrontFirstThenPool() {
@@ -64,9 +68,16 @@ class RegressionV21MhrTest {
     }
 
     @Test fun frontedRetriesNextSniAndIpOn403HtmlNonJson() {
-        assertTrue(controller.contains("const val MAX_FRONTED_ATTEMPTS = 6"))
-        assertTrue(controller.contains("attempt % snis.size"))
-        assertTrue(controller.contains("attempt % addresses.size"))
+        // v22 nested retry: all SNI on pinned 216.239.38.120
+        // first, then the next IP (no diagonal walk, no 6 cap).
+        assertFalse(controller.contains("MAX_FRONTED_ATTEMPTS"))
+        assertFalse(controller.contains("attempt % snis.size"))
+        assertTrue(
+            controller.contains(
+                "addresses.flatMap { address -> snis.map { front -> front to address } }",
+            ),
+        )
+        assertTrue(controller.contains("listOf(\"216.239.38.120\", clean.googleIp)"))
         assertTrue(controller.contains("status < 200 || status >= 400 || html || !json"))
         // Redirects are followed by roundTrip, never retried away;
         // the googleusercontent GET re-enters this same loop.

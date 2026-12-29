@@ -3,7 +3,9 @@ package dev.cluvex.zedsecure.core
 import android.content.Context
 import dev.cluvex.zedsecure.core.AppLog as Log
 import dev.cluvex.zedsecure.domain.config.AppsScriptProfile
+import dev.cluvex.zedsecure.domain.config.AppsScriptTestResult
 import dev.cluvex.zedsecure.domain.config.LocalProxyAuth
+import dev.cluvex.zedsecure.domain.config.MHR_403_GUIDANCE_FA
 import dev.cluvex.zedsecure.domain.config.PersonalCaKind
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -41,10 +43,14 @@ import org.json.JSONObject
  *
  * Wire protocol: POST JSON to the domain-fronted exec URL — TLS to
  * the front domain (default www.google.com, SNI + hostname check on
- * the front), HTTP Host script.google.com, path /macros/s/<id>/exec.
- * Apps Script answers 302 to a one-shot googleusercontent URL, which
- * is GET-fetched the same fronted way. Responses may arrive as a
- * {"z": base64-gzip} envelope when the request asked gz:1.
+ * the front), HTTP Host script.google.com, path
+ * /macros/s/<id>/exec?hl=en (MasterHttpRelay; hl=en keeps Google
+ * from answering with a localized login page). Apps Script answers
+ * 302 to a one-shot googleusercontent URL, which is GET-fetched the
+ * same fronted way; redirects are followed for up to 5 hops.
+ * MasterHttpRelay fetch is plain JSON both ways — no gz request
+ * flag and no {"z": base64-gzip} envelope (that envelope is kept
+ * for Zyrln only, whose script honours gz:1).
  *
  * Two modes, chosen per profile (auto = tunnel, then fetch):
  *  - tunnel (Zyrln with a VPS/Cloudflare exit): raw TCP via
@@ -52,7 +58,7 @@ import org.json.JSONObject
  *    Any TCP destination works; HTTPS stays end-to-end encrypted.
  *    Polling rx makes it high-latency by design (~1-2s round trips).
  *  - fetch (MasterHttpRelay / no exit): one HTTP request per call,
- *    {"k","m","u","h","b"(base64),"r":false,"gz":1} ->
+ *    {"k","m","u","h","b"(base64),"r":false} ->
  *    {"s","h","b"(base64)}. HTTPS is terminated locally with a leaf
  *    from the personal MHR CA (mhr-ca.crt/mhr-ca.key, separate from
  *    the MITM-DomainFronting mycert.* pair), so that CA must be installed
@@ -154,22 +160,9 @@ class AppsScriptController(
         ) {
             mhr("info", "stage=ping skipped mode=direct (no relay)")
         } else pool.execute {
-            runCatching {
-                val reply = roundTrip(
-                    JSONObject().put("k", clean.authKey)
-                        .put("t", JSONObject().put("op", "ping")).toString(),
-                    timeoutMs = 30_000,
-                )
-                // Parse it: v20 logged "ping ok" for a 403 HTML
-                // login page because any body counted as success.
-                val obj = parseRelayJson(reply)
-                obj.optString("e").takeIf { it.isNotEmpty() }
-                    ?.let { throw IOException("relay error: $it") }
-                if (!obj.optBoolean("ok")) {
-                    throw IOException("ping reply without ok=true: ${reply.take(200)}")
-                }
-                mhr("info", "stage=ping ok replyBytes=${reply.length}")
-            }.onFailure { mhr("error", "stage=ping FAILED: ${it.message}") }
+            runCatching { pingOnce(clean, timeoutMs = 30_000) }
+                .onSuccess { mhr("info", "stage=ping ok $it") }
+                .onFailure { mhr("error", "stage=ping FAILED: ${it.message}") }
         }
         return true
     }
@@ -182,6 +175,103 @@ class AppsScriptController(
      */
     fun awaitReady(timeoutMs: Int = 60_000): Boolean =
         active.get() && TunnelReadiness.verify(socksPort, timeoutMs, requireHttpOk = true)
+
+    /**
+     * One real relay round trip, no listeners needed (start()'s
+     * warm-up and the in-app deployment test share this).
+     * MasterHttpRelay has no ping op: ping is a real small fetch
+     * {k,m:GET,u:https://example.com/,h:{},r:false} and success is
+     * judged on the fetch reply's `s`/`e` — never on an `ok`/`t`
+     * field the MHR script does not send. Zyrln keeps its tunnel
+     * ping op and its ok=true check. Returns a log/status summary.
+     */
+    private fun pingOnce(clean: AppsScriptProfile, timeoutMs: Int): String {
+        if (clean.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY) {
+            val payload = JSONObject()
+                .put("k", clean.authKey)
+                .put("m", "GET")
+                .put("u", "https://example.com/")
+                .put("h", JSONObject())
+                .put("r", false)
+            val (reply, httpStatus) = roundTripWithStatus(payload.toString(), timeoutMs)
+            val obj = parseRelayJson(reply)
+            obj.optString("e").takeIf { it.isNotEmpty() }
+                ?.let { throw IOException("relay error: $it (http=$httpStatus)") }
+            val status = obj.optInt("s", 0)
+            if (status !in 200..399) {
+                throw IOException(
+                    "ping fetch failed s=$status http=$httpStatus: ${reply.take(200)}",
+                )
+            }
+            return "http=$httpStatus s=$status replyBytes=${reply.length}"
+        }
+        val reply = roundTrip(
+            JSONObject().put("k", clean.authKey)
+                .put("t", JSONObject().put("op", "ping")).toString(),
+            timeoutMs = timeoutMs,
+        )
+        // Parse it: v20 logged "ping ok" for a 403 HTML login page
+        // because any body counted as success.
+        val obj = parseRelayJson(reply)
+        obj.optString("e").takeIf { it.isNotEmpty() }
+            ?.let { throw IOException("relay error: $it") }
+        if (!obj.optBoolean("ok")) {
+            throw IOException("ping reply without ok=true: ${reply.take(200)}")
+        }
+        return "replyBytes=${reply.length}"
+    }
+
+    /**
+     * In-app deployment test (sheet button): runs [pingOnce]
+     * against [profile] on this throwaway controller and reports
+     * the EXACT HTTP status (and relay `s` when JSON came back),
+     * plus the Persian Anyone / Execute-as-Me / Deployment-ID
+     * guidance on a 403. Blocking; call off the main thread.
+     */
+    fun testOnce(profile: AppsScriptProfile, timeoutMs: Int = 30_000): AppsScriptTestResult {
+        val clean = profile.normalized()
+        this.profile = clean
+        if (!clean.isValid) {
+            return AppsScriptTestResult(
+                ok = false,
+                message = "Deployment ID/URL یا AUTH_KEY کامل نیست. $MHR_403_GUIDANCE_FA",
+            )
+        }
+        if (clean.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY &&
+            clean.mhrMode == AppsScriptProfile.MHR_MODE_DIRECT
+        ) {
+            return AppsScriptTestResult(ok = true, message = "حالت Direct است؛ رله‌ای برای تست نیست.")
+        }
+        return try {
+            val summary = pingOnce(clean, timeoutMs)
+            val http = Regex("http=(\\d+)").find(summary)?.groupValues?.get(1)?.toIntOrNull()
+            val relay = Regex("s=(\\d+)").find(summary)?.groupValues?.get(1)?.toIntOrNull()
+            AppsScriptTestResult(
+                ok = true, httpStatus = http, relayStatus = relay,
+                message = "رله جواب داد: $summary",
+            )
+        } catch (e: RelayHttpException) {
+            AppsScriptTestResult(
+                ok = false, httpStatus = e.status,
+                message = buildString {
+                    append("HTTP ${e.status}: ${e.message}")
+                    if (e.status == 403) append("\n").append(MHR_403_GUIDANCE_FA)
+                },
+            )
+        } catch (e: Exception) {
+            val http = Regex("http=(\\d+)").find(e.message.orEmpty())
+                ?.groupValues?.get(1)?.toIntOrNull()
+            val relay = Regex("\\bs=(\\d+)").find(e.message.orEmpty())
+                ?.groupValues?.get(1)?.toIntOrNull()
+            AppsScriptTestResult(
+                ok = false, httpStatus = http, relayStatus = relay,
+                message = buildString {
+                    append(e.message ?: e.javaClass.simpleName)
+                    if (http == 403 || relay == 403) append("\n").append(MHR_403_GUIDANCE_FA)
+                },
+            )
+        }
+    }
 
     @Synchronized
     fun stop() {
@@ -221,7 +311,20 @@ class AppsScriptController(
                 if (active.get()) Log.w(TAG, "accept failed: ${e.message}")
                 return
             }
-            clients += client
+            // Bounded concurrency: several paired apps share this
+            // lane; unbounded clients/threads let one app's
+            // connection flood starve every other app until the
+            // lane stops responding. Excess connections are
+            // refused fast, existing ones keep flowing.
+            val admitted = synchronized(clients) {
+                if (clients.size >= MAX_CLIENTS) false
+                else { clients += client; true }
+            }
+            if (!admitted) {
+                Log.w(TAG, "client cap $MAX_CLIENTS reached; refusing new connection")
+                runCatching { client.close() }
+                continue
+            }
             pool.execute {
                 try {
                     handler(client)
@@ -549,6 +652,12 @@ class AppsScriptController(
         var head = firstHead
         var url = firstUrl
         while (active.get()) {
+            // Idle keep-alive connections must not pin a thread /
+            // client slot forever (multi-app lane): a connection
+            // silent for CLIENT_IDLE_TIMEOUT_MS is closed, the
+            // app reconnects. Fetch itself runs on the relay
+            // socket with its own deadline, unaffected.
+            runCatching { socket.soTimeout = CLIENT_IDLE_TIMEOUT_MS }
             val current = head ?: readHttpHead(input) ?: return
             head = null
             val parts = current.firstLine.split(' ')
@@ -600,7 +709,12 @@ class AppsScriptController(
             .put("u", url)
             .put("h", JSONObject(headers))
             .put("r", false)
-            .put("gz", 1)
+        // MasterHttpRelay is plain JSON upstream: no gz flag (and
+        // no {"z":...} envelope is decoded for it below). Zyrln's
+        // script honours gz:1, so it keeps asking.
+        if (clean.kind != AppsScriptProfile.KIND_MASTER_HTTP_RELAY) {
+            payload.put("gz", 1)
+        }
         if (body.isNotEmpty()) {
             payload.put("b", Base64.getEncoder().encodeToString(body))
             headers.entries.firstOrNull { it.key.equals("content-type", true) }
@@ -777,78 +891,171 @@ class AppsScriptController(
 
     // -- Fronted Apps Script round trip -------------------------------------
 
+    /** Exact HTTP status of a failed relay round trip, for the
+     *  in-app test status (never collapsed into a vague failure). */
+    private class RelayHttpException(val status: Int, message: String) : IOException(message)
+
     /**
-     * POST [payload] to the fronted exec URL and follow the one 302
-     * to the googleusercontent echo URL, exactly like relay.go.
-     * Returns the (decompressed) response body text.
+     * POST [payload] to the fronted exec URL and follow redirects
+     * (Apps Script answers 302 to a one-shot googleusercontent
+     * echo URL) for up to [MAX_REDIRECT_HOPS] hops, exactly like
+     * upstream. MasterHttpRelay exec URLs carry ?hl=en. Returns
+     * the (decompressed) body text; [roundTripWithStatus] also
+     * returns the final exact HTTP status.
      */
-    private fun roundTrip(payload: String, timeoutMs: Int): String {
+    private fun roundTrip(payload: String, timeoutMs: Int): String =
+        roundTripWithStatus(payload, timeoutMs).first
+
+    private fun roundTripWithStatus(payload: String, timeoutMs: Int): Pair<String, Int> {
         val clean = profile ?: throw IOException("relay stopped")
         val exec = URI(clean.execUrl)
-        Log.i("MHR", "stage=relay-post front=${clean.frontDomain} host=${exec.host} timeoutMs=$timeoutMs ca=mhr-ca.crt caFp=${MitmCa.state(context, PersonalCaKind.MHR).fingerprintSha256.take(23)}")
-        val first = frontedRequest(
-            method = "POST",
-            pathAndQuery = exec.rawPath + (exec.rawQuery?.let { "?$it" } ?: ""),
-            hostHeader = exec.host,
-            body = payload.encodeToByteArray(),
-            timeoutMs = timeoutMs,
-        )
-        val (status, headers, body) = first
-        Log.i("MHR", "stage=relay-post status=$status bytes=${body.size}")
-        if (status in REDIRECT_STATUSES) {
-            val location = headers.firstOrNull { it.first.equals("location", true) }?.second
-                ?: throw IOException("relay redirect without Location (HTTP $status)")
-            val target = URI(location)
-            val second = frontedRequest(
-                method = "GET",
-                pathAndQuery = target.rawPath + (target.rawQuery?.let { "?$it" } ?: ""),
-                hostHeader = target.host ?: exec.host,
-                body = null,
-                timeoutMs = timeoutMs,
-            )
-            return decodeRelayBody(second.third, second.first)
+        val isMhr = clean.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY
+        // ?hl=en on the MHR exec URL (merged with any existing
+        // query): without it Google answers some deployments with
+        // a localized (fa) login HTML page instead of running the
+        // script. The stored canonical execUrl stays query-free.
+        val execQuery = when {
+            !isMhr -> exec.rawQuery
+            exec.rawQuery.isNullOrBlank() -> "hl=en"
+            "hl=" in exec.rawQuery -> exec.rawQuery
+            else -> exec.rawQuery + "&hl=en"
         }
-        return decodeRelayBody(body, status)
+        Log.i("MHR", "stage=relay-post front=${clean.frontDomain} host=${exec.host} hlEn=$isMhr timeoutMs=$timeoutMs ca=mhr-ca.crt caFp=${MitmCa.state(context, PersonalCaKind.MHR).fingerprintSha256.take(23)}")
+        var method = "POST"
+        var pathAndQuery = exec.rawPath + (execQuery?.let { "?$it" } ?: "")
+        var hostHeader = exec.host
+        var requestBody: ByteArray? = payload.encodeToByteArray()
+        var currentUri = exec
+        // Overall deadline across redirect hops + SNI/IP retries:
+        // timeoutMs bounds the whole round trip, not each attempt
+        // (attempts x 90s pinned lane threads under multi-app load
+        // until nothing responded).
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
+        for (hop in 0..MAX_REDIRECT_HOPS) {
+            val remainingMs = (deadlineMs - System.currentTimeMillis()).toInt()
+            if (remainingMs <= 0) {
+                throw IOException("relay round trip timed out after ${timeoutMs}ms")
+            }
+            val (status, headers, body) = frontedRequest(
+                method = method,
+                pathAndQuery = pathAndQuery,
+                hostHeader = hostHeader,
+                body = requestBody,
+                timeoutMs = remainingMs,
+            )
+            Log.i("MHR", "stage=relay-post hop=$hop status=$status bytes=${body.size}")
+            if (status !in REDIRECT_STATUSES) {
+                return decodeRelayBody(body, status) to status
+            }
+            if (hop == MAX_REDIRECT_HOPS) {
+                throw RelayHttpException(
+                    status,
+                    "relay redirect chain exceeded $MAX_REDIRECT_HOPS hops (HTTP $status)",
+                )
+            }
+            val location = headers.firstOrNull { it.first.equals("location", true) }?.second
+                ?: throw RelayHttpException(status, "relay redirect without Location (HTTP $status)")
+            // Relative Locations resolve against the current URL.
+            val target = currentUri.resolve(location)
+            Log.i("MHR", "stage=relay-redirect hop=${hop + 1}/$MAX_REDIRECT_HOPS status=$status host=${target.host}")
+            currentUri = target
+            pathAndQuery = target.rawPath + (target.rawQuery?.let { "?$it" } ?: "")
+            hostHeader = target.host ?: exec.host
+            if (status == 307 || status == 308) {
+                // Method + body are preserved by definition.
+            } else {
+                method = "GET"
+                requestBody = null
+            }
+        }
+        throw IOException("relay redirect loop") // unreachable: hop cap throws above
     }
 
     private fun decodeRelayBody(body: ByteArray, status: Int): String {
         // >= 400, not >= 500: v20 accepted the 403 HTML login page
         // as a relay reply and ping/fetch then failed downstream
         // (or worse, ping logged ok). Redirects never reach here;
-        // roundTrip follows them before decoding.
+        // roundTrip follows them before decoding. The exact status
+        // rides RelayHttpException so the in-app test can show it.
         if (status < 200 || status >= 400) {
             val text = body.decodeToString()
             val hint = if (text.trimStart().startsWith("<")) {
                 " html-not-json hint=deployment access is not public or quota/login page:" +
-                    " redeploy Apps Script with access=Anyone, new version, then update URL/key"
+                    " redeploy Apps Script with access=Anyone, Execute as=Me, new version," +
+                    " then update Deployment ID/URL and key. " + MHR_403_GUIDANCE_FA
             } else ""
-            throw IOException("relay returned HTTP $status:$hint ${text.take(200)}")
+            throw RelayHttpException(status, "relay returned HTTP $status:$hint ${text.take(200)}")
         }
         val text = body.decodeToString()
-        // {"z": "<base64-gzip>"} envelope when gz:1 was honoured.
-        val envelope = runCatching { JSONObject(text) }.getOrNull()
+        // HTML-wrapped 200: Google sometimes wraps the script's
+        // JSON object in an HTML page; extract the object instead
+        // of failing the whole fetch as html-not-json.
+        val jsonText = extractJsonObject(text) ?: text
+        if (profile?.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY) {
+            // Plain JSON upstream: no {"z":...} envelope for MHR.
+            return jsonText
+        }
+        // {"z": "<base64-gzip>"} envelope when gz:1 was honoured
+        // (Zyrln only).
+        val envelope = runCatching { JSONObject(jsonText) }.getOrNull()
         val z = envelope?.optString("z").orEmpty()
         if (z.isNotEmpty()) {
             val inflated = GZIPInputStream(Base64.getDecoder().decode(z).inputStream())
                 .use { it.readBytes() }
             return inflated.decodeToString()
         }
-        return text
+        return jsonText
+    }
+
+    /**
+     * The first balanced JSON object inside [text] (HTML-wrapped
+     * relay replies), or null when there is none / it does not
+     * parse. String- and escape-aware, so braces inside string
+     * values never end the object early.
+     */
+    private fun extractJsonObject(text: String): String? {
+        val start = text.indexOf('{')
+        if (start < 0) return null
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until text.length) {
+            val c = text[i]
+            when {
+                escaped -> escaped = false
+                inString && c == '\\' -> escaped = true
+                c == '"' -> inString = !inString
+                inString -> Unit
+                c == '{' -> depth++
+                c == '}' -> {
+                    depth--
+                    if (depth == 0) {
+                        val candidate = text.substring(start, i + 1)
+                        return candidate.takeIf {
+                            runCatching { JSONObject(it) }.isSuccess
+                        }
+                    }
+                }
+            }
+        }
+        return null
     }
 
     private fun parseRelayJson(raw: String): JSONObject {
         val trimmed = raw.trim()
+        // HTML-wrapped JSON still counts as JSON (see decodeRelayBody).
+        extractJsonObject(trimmed)?.let { return JSONObject(it) }
         if (trimmed.startsWith("<")) {
             val fa = trimmed.contains("دسترسی") || trimmed.contains("مجوز") || trimmed.contains("ورود")
             Log.e(
                 "MHR",
                 "stage=relay-response FAILED reason=html-not-json faPage=$fa " +
-                    "hint=deployment access is not public or quota/login page: redeploy Apps Script with access=Anyone, new version, then update URL/key",
+                    "hint=deployment access is not public or quota/login page: redeploy Apps Script with access=Anyone, Execute as=Me, new version, then update Deployment ID/URL and key",
             )
             throw IOException(
                 "Apps Script returned HTML instead of JSON — deployment access is not Anyone, or quota/login page. " +
-                    "Redeploy with access=Anyone (new version) and update the URL/key. " +
-                    "دسترسی دیپلوی روی Anyone نیست یا سهمیه/صفحه ورود است؛ دوباره با دسترسی Anyone منتشر کن.",
+                    "Redeploy with access=Anyone, Execute as=Me (new version) and update the Deployment ID/URL and key. " +
+                    MHR_403_GUIDANCE_FA,
             )
         }
         return try {
@@ -861,15 +1068,17 @@ class AppsScriptController(
     /**
      * One fronted HTTPS request; returns status, headers, body.
      *
-     * Retries the next pinned IP AND the next SNI (front domain
-     * first, then the rotation pool) when an attempt answers
-     * >= 400, an HTML page, or a non-JSON body: v20 returned the
-     * first 403 HTML login page as-is, so a bad SNI/IP edge was
-     * never escaped. Redirects are returned untouched for
-     * [roundTrip] to follow (the googleusercontent GET goes
-     * through this same retry loop). Capped at
-     * [MAX_FRONTED_ATTEMPTS] attempts; every attempt is logged
-     * with its sni/ip/status.
+     * Retry is NESTED, upstream-style: every SNI candidate (front
+     * domain first, then the rotation pool) is tried on the first
+     * pinned IP (216.239.38.120) before moving to the next IP,
+     * whenever an attempt answers >= 400, an HTML page with no
+     * extractable JSON object, or a non-JSON body. A 200 whose
+     * JSON object is HTML-wrapped is extracted BEFORE the html
+     * retry check, so it counts as the JSON reply it is.
+     * Redirects are returned untouched for [roundTrip] to follow
+     * (the googleusercontent GET goes through this same loop).
+     * Every attempt is logged with its sni/ip/status; exhaustion
+     * throws with the last exact HTTP status when there was one.
      */
     private fun frontedRequest(
         method: String,
@@ -879,30 +1088,39 @@ class AppsScriptController(
         timeoutMs: Int,
     ): Triple<Int, List<Pair<String, String>>, ByteArray> {
         val clean = profile ?: throw IOException("relay stopped")
+        val isMhr = clean.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY
         val snis = sniCandidates(clean)
-        // Upstream MHR dials a pinned Google IP (google_ip
-        // 216.239.38.120) with SNI=front, Host=script.google.com.
-        // Resolving www.google.com locally can land on an edge that
-        // answers the Host/SNI split with a Google login HTML page
-        // (A54 log: relay ping returned fa HTML, script never hit).
-        val pinned = (listOf(clean.googleIp) + listOf(
-            "216.239.38.120", "216.239.36.120", "216.239.34.120", "216.239.32.120",
+        // Upstream MHR dials a pinned Google IP with SNI=front,
+        // Host=script.google.com: 216.239.38.120 FIRST (then the
+        // profile google_ip if it differs, then the other pinned
+        // edges). Resolving www.google.com locally can land on an
+        // edge that answers the Host/SNI split with a Google login
+        // HTML page (A54 log: relay ping returned fa HTML, script
+        // never hit), so resolved addresses only trail the pinned
+        // set — and MHR never leaves the pinned set at all.
+        val pinned = (listOf("216.239.38.120", clean.googleIp) + listOf(
+            "216.239.36.120", "216.239.34.120", "216.239.32.120",
         )).distinct().map { InetAddress.getByName(it) }
-        val resolved = runCatching {
+        val resolved = if (isMhr) emptyList() else runCatching {
             InetAddress.getAllByName(clean.frontDomain).toList()
         }.getOrDefault(emptyList())
         val addresses = (pinned + resolved).distinctBy { it.hostAddress }
         if (addresses.isEmpty()) throw IOException("cannot resolve front domain ${clean.frontDomain}")
-        mhr("debug", "stage=fronted snis=${snis.take(3)} google_ip=${clean.googleIp} verifyTls=${clean.verifyUpstreamTls}")
+        // Nested plan: all SNI on pinned 216.239.38.120 first,
+        // then all SNI on the next IP, and so on.
+        val attemptPlan = addresses.flatMap { address -> snis.map { front -> front to address } }
+        mhr("debug", "stage=fronted snis=${snis.size} ips=${addresses.map { it.hostAddress }} attempts=${attemptPlan.size} google_ip=${clean.googleIp} verifyTls=${clean.verifyUpstreamTls}")
         var lastError: Exception? = null
         var lastBad: String? = null
-        for (attempt in 0 until MAX_FRONTED_ATTEMPTS) {
-            // Diagonal walk: each retry changes both the SNI and
-            // the pinned IP, so one bad edge combo is left behind
-            // in a single step instead of exhausting every IP
-            // under the same failing SNI first.
-            val front = snis[attempt % snis.size]
-            val address = addresses[attempt % addresses.size]
+        var lastBadStatus: Int? = null
+        val deadlineMs = System.currentTimeMillis() + timeoutMs
+        for ((attempt, plan) in attemptPlan.withIndex()) {
+            val remainingMs = (deadlineMs - System.currentTimeMillis()).toInt()
+            if (remainingMs <= 0) {
+                lastError = IOException("fronted relay deadline ${timeoutMs}ms exceeded")
+                break
+            }
+            val (front, address) = plan
             var raw: Socket? = null
             try {
                 raw = if (clean.upstreamSocks5.isNotBlank()) {
@@ -911,7 +1129,10 @@ class AppsScriptController(
                     Socket().apply {
                         tcpNoDelay = true
                         if (!protectSocket(this)) throw IOException("VpnService.protect failed")
-                        connect(InetSocketAddress(address, 443), CONNECT_TIMEOUT_MS)
+                        connect(
+                            InetSocketAddress(address, 443),
+                            minOf(CONNECT_TIMEOUT_MS, remainingMs),
+                        )
                     }
                 }
                 val factory = if (clean.verifyUpstreamTls) {
@@ -933,19 +1154,30 @@ class AppsScriptController(
                         applicationProtocols = arrayOf("http/1.1")
                     }
                 }
-                tls.soTimeout = timeoutMs
+                tls.soTimeout = remainingMs
                 tls.startHandshake()
                 val head = StringBuilder()
                 head.append("$method $pathAndQuery HTTP/1.1\r\n")
                 head.append("Host: $hostHeader\r\n")
-                head.append("User-Agent: ZedSecure\r\n")
-                head.append("Accept: application/json\r\n")
+                if (isMhr) {
+                    // Upstream MHR headers: NO ZedSecure
+                    // User-Agent (a custom UA is one of the
+                    // signals that earns the login HTML page),
+                    // Accept json/text/plain/*, keep-alive.
+                    head.append("Accept: application/json, text/plain, */*\r\n")
+                } else {
+                    head.append("User-Agent: ZedSecure\r\n")
+                    head.append("Accept: application/json\r\n")
+                }
                 head.append("Accept-Encoding: gzip\r\n")
                 if (body != null) {
                     head.append("Content-Type: application/json\r\n")
                     head.append("Content-Length: ${body.size}\r\n")
                 }
-                head.append("Connection: close\r\n\r\n")
+                head.append(
+                    if (isMhr) "Connection: keep-alive\r\n\r\n"
+                    else "Connection: close\r\n\r\n",
+                )
                 tls.outputStream.write(head.toString().encodeToByteArray())
                 if (body != null) tls.outputStream.write(body)
                 tls.outputStream.flush()
@@ -957,9 +1189,13 @@ class AppsScriptController(
                 var responseBody = readHttpBody(input, responseHead, cap = MAX_RELAY_BODY)
                     ?: throw IOException("relay response body truncated")
                 if (responseBody.isEmpty() && responseHead.header("content-length") == null &&
-                    responseHead.header("transfer-encoding") == null && status !in REDIRECT_STATUSES
+                    responseHead.header("transfer-encoding") == null && status !in REDIRECT_STATUSES &&
+                    responseHead.header("connection")?.contains("keep-alive", true) != true
                 ) {
-                    // Connection: close with no length: body runs to EOF.
+                    // Connection: close with no length: body runs to
+                    // EOF. A keep-alive reply (MHR) always carries a
+                    // length/chunking; waiting for EOF there would
+                    // hang until the socket timeout.
                     responseBody = input.readBytes().take(MAX_RELAY_BODY).toByteArray()
                 }
                 if (responseHead.header("content-encoding")?.contains("gzip", true) == true &&
@@ -968,6 +1204,14 @@ class AppsScriptController(
                     responseBody = GZIPInputStream(responseBody.inputStream()).use { it.readBytes() }
                 }
                 runCatching { tls.close() }
+                // Extract the JSON object from an HTML-wrapped 200
+                // BEFORE the html retry check: that reply IS the
+                // script's JSON, just wrapped by Google.
+                if (status in 200..299) {
+                    extractJsonObject(responseBody.decodeToString())?.let { extracted ->
+                        responseBody = extracted.encodeToByteArray()
+                    }
+                }
                 val trimmed = responseBody.decodeToString().trimStart()
                 val html = trimmed.startsWith("<")
                 val json = trimmed.startsWith("{")
@@ -975,30 +1219,33 @@ class AppsScriptController(
                     (status < 200 || status >= 400 || html || !json)
                 mhr(
                     if (retryable) "warn" else "info",
-                    "stage=fronted attempt=${attempt + 1}/$MAX_FRONTED_ATTEMPTS sni=$front " +
+                    "stage=fronted attempt=${attempt + 1}/${attemptPlan.size} sni=$front " +
                         "ip=${address.hostAddress} status=$status bytes=${responseBody.size} " +
-                        "html=$html json=$json" + if (retryable) " retry=next-sni-ip" else "",
+                        "html=$html json=$json" + if (retryable) " retry=next-sni-then-ip" else "",
                 )
                 if (!retryable) return Triple(status, responseHead.headers, responseBody)
+                lastBadStatus = status
                 lastBad = "HTTP $status sni=$front ip=${address.hostAddress} html=$html json=$json" +
                     if (html) {
                         " hint=deployment access is not public or quota/login page:" +
-                            " redeploy Apps Script with access=Anyone, new version, then update URL/key"
+                            " redeploy Apps Script with access=Anyone, Execute as=Me, new version," +
+                            " then update Deployment ID/URL and key. " + MHR_403_GUIDANCE_FA
                     } else ""
             } catch (e: Exception) {
                 lastError = e
                 mhr(
                     "warn",
-                    "stage=fronted attempt=${attempt + 1}/$MAX_FRONTED_ATTEMPTS sni=$front " +
-                        "ip=${address.hostAddress} FAILED reason=${e.message} retry=next-sni-ip",
+                    "stage=fronted attempt=${attempt + 1}/${attemptPlan.size} sni=$front " +
+                        "ip=${address.hostAddress} FAILED reason=${e.message} retry=next-sni-then-ip",
                 )
                 runCatching { raw?.close() }
             }
         }
-        throw IOException(
-            "fronted relay request failed after $MAX_FRONTED_ATTEMPTS attempts: " +
-                (lastBad ?: lastError?.message ?: "no attempt made"),
-        )
+        val failure = "fronted relay request failed after ${attemptPlan.size} attempts: " +
+            (lastBad ?: lastError?.message ?: "no attempt made")
+        // Keep the exact HTTP status (e.g. 403) for the in-app test.
+        lastBadStatus?.let { throw RelayHttpException(it, failure) }
+        throw IOException(failure)
     }
 
     // -- HTTP parsing helpers ------------------------------------------------
@@ -1093,10 +1340,13 @@ class AppsScriptController(
 
     private companion object {
         const val TAG = "AppsScript"
-        const val MAX_FRONTED_ATTEMPTS = 6
+        const val MAX_REDIRECT_HOPS = 5
         const val CONNECT_TIMEOUT_MS = 10_000
         const val HANDSHAKE_TIMEOUT_MS = 15_000
         const val FETCH_TIMEOUT_MS = 90_000
+        // Multi-app MITM lane bounds (see acceptLoop/relayHttp).
+        const val MAX_CLIENTS = 512
+        const val CLIENT_IDLE_TIMEOUT_MS = 60_000
         const val TUNNEL_OPEN_TIMEOUT_MS = 45_000
         const val TUNNEL_RX_WAIT_MS = 2_000
         const val TUNNEL_CHUNK = 64 * 1024

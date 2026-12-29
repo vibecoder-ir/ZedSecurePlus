@@ -255,13 +255,18 @@ object SingBoxConfigs {
     }
 
     /**
-     * [hijackDns] false is for the per-app front ONLY: app DNS must
-     * stay an ordinary per-package flow into its lane/default Xray
-     * inbound (where port 53 is hijacked into that config's own
-     * dns-module). Hijacking in the front resolved every app through
-     * the front's Cloudflare DoH detouring via the default lane, which
-     * died EOF on a Serverless main (v13 A54 log) and mismatched
-     * lane DNS. A sing-box main keeps hijack + Cloudflare resolver.
+     * [hijackDns] false is for the per-app front (and a sing-box
+     * main hosting a Serverless lane): app DNS must stay an
+     * ordinary per-package flow into its lane/default Xray inbound
+     * (where port 53 is handled by that config — or, for a
+     * Serverless lane, rides the lane outbound as its own DNS).
+     * Hijacking in the front resolved every app through the
+     * front's Cloudflare DoH detouring via the default lane, which
+     * died EOF 1.1.1.1:443 on a Serverless main/lane and
+     * mismatched lane DNS; so with hijack off the front's OWN
+     * resolver is plain UDP DNS too — no cloudflare-dns DoH
+     * anywhere in the final front JSON. A sing-box main without a
+     * Serverless lane keeps hijack + Cloudflare resolver.
      */
     fun guardForDevice(json: String, hijackDns: Boolean = true): String {
         val root = SingBoxJson.parse(json) as? JsonObject ?: return json
@@ -393,7 +398,30 @@ object SingBoxConfigs {
             } else {
                 remove("rules")
             }
-            put("servers", JsonArray(cloudflareDnsServers(detour) + fakeIpServers))
+            // hijackDns=false (per-app front / Serverless lane):
+            // plain DNS only, never the cloudflare-dns DoH dial
+            // that died EOF through the default/Serverless path.
+            // A raw MITM/Serverless main's OWN plain DNS servers
+            // (set by PerAppFront from the config) survive: the
+            // TUN DNS address must stay the config's own resolver,
+            // exactly as the no-lanes TUN had it — overwriting it
+            // with 1.1.1.1 sent browser DNS somewhere the MITM
+            // config never chose and it died with lanes present.
+            // DoH/DoT servers are still dropped, never kept.
+            val ownPlainDns = if (hijackDns) emptyList() else oldServers
+                .filter { it.string("type") in setOf("udp", "tcp", null) }
+                .mapNotNull { it.string("server")?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                .filter { server ->
+                    server.all { it.isDigit() || it == '.' || it == ':' ||
+                        it in 'a'..'f' || it in 'A'..'F' }
+                }
+            put(
+                "servers",
+                JsonArray(
+                    (if (hijackDns) cloudflareDnsServers(detour)
+                    else plainDnsServers(detour, ownPlainDns)) + fakeIpServers,
+                ),
+            )
             put("final", JsonPrimitive(AdultBlock.SINGBOX_DNS_TAG))
         })
 
@@ -443,6 +471,35 @@ object SingBoxConfigs {
             if (!detour.isNullOrBlank()) put("detour", detour)
         },
     )
+
+    /**
+     * Plain (non-DoH) resolver for the per-app front: UDP DNS to
+     * the literal 1.1.1.1, detouring through the default lane
+     * like everything else in the front — where the default
+     * config's own port-53 handling (dns-module DoH, or a
+     * Serverless main's own DNS) takes it from there. No
+     * cloudflare-dns hostname, no 1.1.1.1:443 DoH dial to die
+     * EOF through a Serverless main/lane. Same final tag as the
+     * DoH server so domain_resolver references stay valid.
+     */
+    fun plainDnsServers(
+        detour: String? = null,
+        servers: List<String> = listOf(AdultBlock.CLOUDFLARE_DNS_IPS.first()),
+    ): List<JsonObject> = servers
+        .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        .ifEmpty { listOf(AdultBlock.CLOUDFLARE_DNS_IPS.first()) }
+        .mapIndexed { index, server ->
+            buildJsonObject {
+                put("type", "udp")
+                put(
+                    "tag",
+                    if (index == 0) AdultBlock.SINGBOX_DNS_TAG
+                    else AdultBlock.SINGBOX_DNS_TAG + "-" + index,
+                )
+                put("server", server)
+                if (!detour.isNullOrBlank()) put("detour", detour)
+            }
+        }
 
     private fun cloudflareResolverRef(ref: JsonElement): JsonElement = when (ref) {
         is JsonObject -> JsonObject(ref + ("server" to JsonPrimitive(AdultBlock.SINGBOX_DNS_TAG)))

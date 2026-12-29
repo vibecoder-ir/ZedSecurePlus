@@ -73,6 +73,13 @@ object MitmCa {
 
     private val leafContexts = ConcurrentHashMap<String, SSLContext>()
 
+    // Serializes CA pair creation/replacement and leaf-context
+    // creation: several paired apps (or main + lane MHR) hitting
+    // a missing CA at once must generate ONE pair, not race two
+    // generations through the same files and leave a cert/key
+    // mismatch every app then rejects.
+    private val caLock = Any()
+
     fun assetDir(context: Context): File = File(context.filesDir, "assets").apply { mkdirs() }
 
     /** Storage dir of one kind's pair (assets for MITM, mhr-ca for MHR). */
@@ -194,6 +201,12 @@ object MitmCa {
         context: Context,
         force: Boolean = false,
         kind: PersonalCaKind = PersonalCaKind.MITM,
+    ): Result<State> = synchronized(caLock) { generateLocked(context, force, kind) }
+
+    private fun generateLocked(
+        context: Context,
+        force: Boolean,
+        kind: PersonalCaKind,
     ): Result<State> = runCatching {
         if (!force && load(context, kind) != null) return@runCatching state(context, kind)
         val random = SecureRandom()
@@ -234,6 +247,13 @@ object MitmCa {
         name: String,
         bytes: ByteArray,
         kind: PersonalCaKind = PersonalCaKind.MITM,
+    ): String? = synchronized(caLock) { importFileLocked(context, name, bytes, kind) }
+
+    private fun importFileLocked(
+        context: Context,
+        name: String,
+        bytes: ByteArray,
+        kind: PersonalCaKind,
     ): String? {
         val lower = name.lowercase()
         val text = runCatching { bytes.decodeToString() }.getOrNull().orEmpty()
@@ -268,7 +288,10 @@ object MitmCa {
     }
 
     /** Existing pair, generating one first when absent (relay start). */
-    fun ensure(context: Context, kind: PersonalCaKind = PersonalCaKind.MITM): Material? {
+    fun ensure(context: Context, kind: PersonalCaKind = PersonalCaKind.MITM): Material? =
+        synchronized(caLock) { ensureLocked(context, kind) }
+
+    private fun ensureLocked(context: Context, kind: PersonalCaKind): Material? {
         load(context, kind)?.let { return it }
         generate(context, kind = kind)
             .onFailure { Log.w(TAG, "${kind.subjectLabel} CA generation failed: ${it.message}") }
@@ -293,8 +316,18 @@ object MitmCa {
         if (clean.isEmpty()) return null
         val cacheKey = kind.name + ":" + clean
         leafContexts[cacheKey]?.let { return it }
-        val ca = ensure(context, kind) ?: return null
-        return runCatching {
+        // One leaf context per host even when several paired
+        // apps connect to it at once (double-checked under the
+        // same lock that guards CA replacement).
+        return synchronized(caLock) {
+            leafContexts[cacheKey]?.let { return@synchronized it }
+            val ca = ensureLocked(context, kind) ?: return@synchronized null
+            buildLeafContext(ca, clean, cacheKey)
+        }
+    }
+
+    private fun buildLeafContext(ca: Material, clean: String, cacheKey: String): SSLContext? =
+        runCatching {
             val leafPair = KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
             val leaf = leafCertificate(ca, clean, leafPair)
             val store = KeyStore.getInstance("PKCS12").apply { load(null, null) }
@@ -304,7 +337,6 @@ object MitmCa {
             SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, null, SecureRandom()) }
                 .also { leafContexts[cacheKey] = it }
         }.onFailure { Log.w(TAG, "leaf for $clean failed: ${it.message}") }.getOrNull()
-    }
 
     /**
      * Save that kind's cert PEM to the phone Downloads under exactly
@@ -576,7 +608,13 @@ object MitmCa {
     }
 
     private fun writeAtomically(target: File, text: String) {
-        val temp = File(target.parentFile, target.name + ".tmp")
+        // Unique temp per writer: a shared "<name>.tmp" let two
+        // concurrent CA generations interleave into one file.
+        val temp = File(
+            target.parentFile,
+            target.name + "." + Thread.currentThread().id + "." +
+                System.nanoTime() + ".tmp",
+        )
         temp.writeText(text)
         if (!temp.renameTo(target)) {
             target.writeText(text)

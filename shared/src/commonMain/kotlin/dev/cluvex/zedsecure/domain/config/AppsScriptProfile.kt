@@ -193,6 +193,29 @@ data class AppsScriptProfile(
 }
 
 /**
+ * One in-app Apps Script / MasterHttpRelay deployment test: the
+ * exact HTTP status the fronted exec round trip ended on (null
+ * when no HTTP response ever arrived), the relay fetch status
+ * `s` when the script answered JSON, and a human message. The
+ * sheet shows these verbatim — never a vague ok/fail.
+ */
+data class AppsScriptTestResult(
+    val ok: Boolean,
+    val httpStatus: Int? = null,
+    val relayStatus: Int? = null,
+    val message: String = "",
+) {
+    val isForbidden: Boolean get() = httpStatus == 403 || relayStatus == 403
+}
+
+/** Persian fix-it guidance shown on an exact HTTP 403 from the
+ *  deployment: the three settings that actually cause it. */
+const val MHR_403_GUIDANCE_FA: String =
+    "راهنما: دسترسی دیپلوی (Who has access) را روی Anyone بگذار، " +
+        "Execute as را روی Me بگذار و Deployment ID/URL را دوباره چک کن؛ " +
+        "بعد از هر تغییر، نسخهٔ جدید (New version) منتشر کن."
+
+/**
  * patterniha MITM-DomainFronting (GPL): a subscription of raw Xray
  * JSON profiles (fragA / fragB / oob) whose MITM inbound signs with
  * the user's own CA in mycert.crt / mycert.key (asset files next to

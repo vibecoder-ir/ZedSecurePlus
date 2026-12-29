@@ -121,10 +121,15 @@ class GephController(
         val socket = File(dir, "$stem.sock")
         // The cache is keyed by credential hash so two accounts never
         // share an auth token (the core stores it under a fixed key).
+        // A lane instance gets its own cache file too: main/chain
+        // Geph + Geph lane on the same account must not share one
+        // sqlite cache between two cores.
         val cache = if (dryRun) {
             File(dir, "query-cache.db")
-        } else {
+        } else if (instanceTag.isBlank()) {
             File(dir, "cache-${credentialTag(secret)}.db")
+        } else {
+            File(dir, "cache-$instanceTag-${credentialTag(secret)}.db")
         }
         socket.delete()
         val json = GephConfigBuilder.build(

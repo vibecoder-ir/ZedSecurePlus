@@ -72,19 +72,25 @@ class RegressionV12Test {
             dohServer["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content,
         )
         assertEquals("app-default", dohServer["detour"]!!.jsonPrimitive.content)
-        // Per-app front carries the same fixed resolver.
-        val front = parse(
-            PerAppFront.build(
-                PerAppFront.lanes(mapOf("com.example.app" to "p1")),
-                defaultXrayPort = 10808,
-                auth = null,
-            ),
+        // v22: the per-app front does NOT carry the DoH resolver
+        // any more (EOF 1.1.1.1:443 through Serverless main/lane);
+        // its own resolution is plain UDP DNS via the default
+        // lane. cloudflareDnsServers itself (sing-box mains)
+        // is unchanged, asserted above.
+        val frontJson = PerAppFront.build(
+            PerAppFront.lanes(mapOf("com.example.app" to "p1")),
+            defaultXrayPort = 10808,
+            auth = null,
         )
+        assertFalse(frontJson.contains(AdultBlock.CLOUDFLARE_DOH_HOST))
+        assertFalse(frontJson.contains("hijack-dns"))
+        val front = parse(frontJson)
         val dnsServers = front["dns"]!!.jsonObject["servers"]!!.jsonArray
             .map { it.jsonObject }
         assertTrue(dnsServers.any {
-            it["tls"]?.jsonObject?.get("server_name")
-                ?.jsonPrimitive?.contentOrNull == AdultBlock.CLOUDFLARE_DOH_HOST
+            it["type"]?.jsonPrimitive?.contentOrNull == "udp" &&
+                it["server"]?.jsonPrimitive?.contentOrNull == "1.1.1.1" &&
+                it["detour"]?.jsonPrimitive?.contentOrNull == PerAppFront.DEFAULT_TAG
         })
     }
 
