@@ -402,7 +402,10 @@ object SingBoxConfigs {
             val laneDnsServers = if (hijackDns) emptyList() else
                 oldServers.filter {
                     (it.string("tag") ?: "").startsWith(PerAppFront.LANE_DNS_PREFIX) &&
-                        it.string("type") in setOf("udp", "tcp", null)
+                        // v31: pure Serverless lane DNS is https
+                        // (DoH/443 through the lane); dropping it
+                        // here would strand its package DNS rule.
+                        it.string("type") in setOf("udp", "tcp", "https", null)
                 }
             if (ipv6Rejected || laneDnsRules.isNotEmpty()) {
                 put("rules", buildJsonArray {

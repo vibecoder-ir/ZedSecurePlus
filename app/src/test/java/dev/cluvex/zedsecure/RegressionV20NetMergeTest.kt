@@ -46,7 +46,7 @@ class RegressionV20NetMergeTest {
     @Test fun serverlessFreedomDialerIsClonedAndSteered() {
         val result = NetMergeConfig.applyXray(serverless, 18080)
         assertTrue(result.wired)
-        assertEquals(listOf("proxy"), result.applied)
+        assertEquals(listOf("proxy", "zed-netmerge-direct"), result.applied)
         val out = result.json
         // proxy -> cloned dialer -> balancer; original direct kept
         // for routing, unsteered, finalmask preserved on the clone.
@@ -77,7 +77,7 @@ class RegressionV20NetMergeTest {
         """.trimIndent()
         val result = NetMergeConfig.applyXray(xray, 18080)
         assertTrue(result.wired)
-        assertEquals(listOf("proxy"), result.applied)
+        assertEquals(listOf("proxy", "zed-netmerge-direct"), result.applied)
         assertTrue(result.json.contains("\"dialerProxy\":\"zed-netmerge-dialer\""))
         assertTrue(result.json.contains("\"packets\":\"tlshello\""))
         // Original fragment outbound still present, unsteered.
@@ -103,8 +103,11 @@ class RegressionV20NetMergeTest {
             ],"routing":{"rules":[]}}
         """.trimIndent()
         val result = NetMergeConfig.applyXray(wg, 18080)
-        assertFalse(result.wired)
-        assertEquals(wg, result.json)
+        // WireGuard itself is never claimed merged; since v31 the
+        // direct clone still steers, so the result is wired for
+        // direct traffic only.
+        assertFalse(result.applied.contains("proxy"))
+        assertEquals(listOf("zed-netmerge-direct"), result.applied)
         assertTrue(result.skipped.any { it.contains("wireguard") })
     }
 
@@ -119,7 +122,7 @@ class RegressionV20NetMergeTest {
         """.trimIndent()
         val result = NetMergeConfig.applySingBox(singBox, 18080)
         assertTrue(result.wired)
-        assertEquals(listOf("proxy"), result.applied)
+        assertEquals(listOf("proxy", "zed-netmerge-direct"), result.applied)
         assertTrue(result.json.contains("\"detour\":\"zed-netmerge-dialer\""))
         assertTrue(result.json.contains("\"tag\":\"zed-netmerge-dialer\""))
         assertTrue(result.json.contains("\"detour\":\"zed-netmerge\""))

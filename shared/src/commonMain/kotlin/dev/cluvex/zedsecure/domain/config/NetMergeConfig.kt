@@ -62,10 +62,17 @@ import kotlinx.serialization.json.putJsonObject
  *    carrier), per-app lane tags, and Xray wireguard (which
  *    ignores sockopt.dialerProxy and would dial direct while
  *    claiming merged) are skipped and reported, never faked.
- *  - direct/block/dns outbounds are never steered themselves:
- *    direct/LAN traffic must stay direct. Only a clone of a
- *    freedom DIALER (referenced by a proxy's dialerProxy) is
- *    steered, and only proxy dials reach the clone.
+ *  - block/dns outbounds are never steered. Since v31 the
+ *    `direct` outbound gets a steered clone ([DIRECT_TAG]):
+ *    standalone net-merge merges ALL traffic, and Erfan's A54
+ *    speedtest showed domestic/direct traffic on one network
+ *    only because direct was never steered. Routing rules to
+ *    `direct` are repointed at the clone EXCEPT private/LAN
+ *    rules, and an explicit private-CIDR rule to the original
+ *    direct is inserted so LAN never rides the balancer (a
+ *    LAN address pinned to cellular is unreachable). Note:
+ *    merged direct traffic leaves from two public IPs, which
+ *    can upset banking logins — that is inherent to merging.
  *
  * When [port] <= 0 (toggle off) the input string is returned
  * byte-identical: no parse, no re-encode. Re-applying to an
@@ -78,6 +85,36 @@ object NetMergeConfig {
     /** Clone of a terminal freedom dialer (fragment/serverless),
      *  steered through the balancer; see class doc. */
     const val DIALER_TAG = "zed-netmerge-dialer"
+
+    /** Steered clone of the `direct` outbound (v31): routing
+     *  rules to direct are repointed here, private/LAN excepted. */
+    const val DIRECT_TAG = "zed-netmerge-direct"
+
+    private val PRIVATE_CIDRS = listOf(
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+        "127.0.0.0/8", "169.254.0.0/16",
+        "::1/128", "fc00::/7", "fe80::/10",
+    )
+
+    private fun JsonElement?.strings(): List<String> =
+        (this as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+
+    /** A routing rule that must stay on the unmerged direct:
+     *  private/LAN destinations or the DNS module's own flows. */
+    private fun isPrivateRule(rule: JsonObject): Boolean {
+        val ips = rule["ip"].strings() + rule["ip_cidr"].strings()
+        if (ips.any {
+                it == "geoip:private" || it in PRIVATE_CIDRS ||
+                    it.startsWith("10.") || it.startsWith("192.168.") ||
+                    it.startsWith("127.") || it.startsWith("169.254.")
+            }
+        ) return true
+        if ((rule["ip_is_private"] as? JsonPrimitive)?.contentOrNull == "true") return true
+        val domains = rule["domain"].strings()
+        if (domains.any { it == "geosite:private" }) return true
+        if (rule["inboundTag"].strings().any { it == "dns" }) return true
+        return false
+    }
 
     data class Result(
         val json: String,
@@ -289,6 +326,57 @@ object NetMergeConfig {
             }
         }
 
+        // v31: steered direct clone. Routing rules to `direct`
+        // move to the clone except private/LAN/DNS-module rules;
+        // an explicit private rule is inserted after the first
+        // rule (adult block stays first) so LAN never merges.
+        val directOutbound = outbounds.firstOrNull {
+            it.string("tag") == "direct" &&
+                it.string("protocol")?.lowercase() in XRAY_DIALER_PROTOCOLS
+        }
+        var directClone: JsonObject? = null
+        var newRouting: JsonObject? = null
+        if (directOutbound != null) {
+            directClone = withXrayDialer(
+                buildJsonObject {
+                    directOutbound.forEach { (k, v) ->
+                        if (k != "tag" && k != "mux" && k != "proxySettings") put(k, v)
+                    }
+                    put("tag", DIRECT_TAG)
+                },
+                TAG,
+            )
+            applied += DIRECT_TAG
+            val routing = root["routing"] as? JsonObject
+            val rules = (routing?.get("rules") as? JsonArray)
+                ?.mapNotNull { it as? JsonObject }.orEmpty()
+                .filterNot {
+                    it.string("outboundTag") == "direct" &&
+                        it["ip"].strings().containsAll(PRIVATE_CIDRS)
+                }
+                .map { rule ->
+                    if (rule.string("outboundTag") == "direct" && !isPrivateRule(rule)) {
+                        JsonObject(rule + ("outboundTag" to JsonPrimitive(DIRECT_TAG)))
+                    } else {
+                        rule
+                    }
+                }
+            val privateRule = buildJsonObject {
+                put("type", "field")
+                put("ip", JsonArray(PRIVATE_CIDRS.map { JsonPrimitive(it) }))
+                put("outboundTag", "direct")
+            }
+            val withPrivate = if (rules.isEmpty()) {
+                listOf(privateRule)
+            } else {
+                listOf(rules.first(), privateRule) + rules.drop(1)
+            }
+            newRouting = JsonObject(
+                (routing ?: JsonObject(emptyMap())) +
+                    ("rules" to JsonArray(withPrivate)),
+            )
+        }
+
         if (applied.isEmpty()) {
             return Result(configJson, applied = emptyList(), skipped = skipped)
         }
@@ -309,10 +397,12 @@ object NetMergeConfig {
         // proxy — never to the balancer directly.
         val kept = rewritten.filterNot {
             val t = it.string("tag")
-            t == TAG || clones.values.any { c -> c.string("tag") == t }
+            t == TAG || t == DIRECT_TAG || clones.values.any { c -> c.string("tag") == t }
         }
         val out = JsonObject(
-            root + ("outbounds" to JsonArray(kept + clones.values + balancer)),
+            root + ("outbounds" to JsonArray(
+                kept + clones.values + listOfNotNull(directClone) + balancer,
+            )) + (newRouting?.let { mapOf("routing" to it) } ?: emptyMap()),
         )
         return Result(out.toString(), applied = applied, skipped = skipped, muxStripped = muxStripped)
     }
@@ -427,6 +517,54 @@ object NetMergeConfig {
         val newOutbounds = rewrite(outbounds, "outbound")
         val newEndpoints = rewrite(endpoints, "endpoint")
 
+        // v31: steered direct clone, same contract as Xray.
+        val directOutbound = outbounds.firstOrNull {
+            it.string("tag") == "direct" && it.string("type")?.lowercase() == "direct"
+        }
+        var directClone: JsonObject? = null
+        var newRoute: JsonObject? = null
+        if (directOutbound != null) {
+            directClone = buildJsonObject {
+                directOutbound.forEach { (k, v) ->
+                    if (k != "tag" && k != "detour") put(k, v)
+                }
+                put("tag", DIRECT_TAG)
+                put("detour", TAG)
+            }
+            applied += DIRECT_TAG
+            val route = root["route"] as? JsonObject
+            val rules = (route?.get("rules") as? JsonArray)
+                ?.mapNotNull { it as? JsonObject }.orEmpty()
+                .filterNot {
+                    it.string("outbound") == "direct" &&
+                        it["ip_cidr"].strings().containsAll(PRIVATE_CIDRS)
+                }
+                .map { rule ->
+                    if (rule.string("outbound") == "direct" && !isPrivateRule(rule)) {
+                        JsonObject(rule + ("outbound" to JsonPrimitive(DIRECT_TAG)))
+                    } else {
+                        rule
+                    }
+                }
+            val privateRule = buildJsonObject {
+                put("ip_cidr", JsonArray(PRIVATE_CIDRS.map { JsonPrimitive(it) }))
+                put("action", "route")
+                put("outbound", "direct")
+            }
+            // Keep sniff/hijack-dns/adult-reject prelude first.
+            var insertAt = 0
+            while (insertAt < rules.size &&
+                rules[insertAt].string("action") in setOf("sniff", "hijack-dns", "reject")
+            ) insertAt++
+            val withPrivate = rules.take(insertAt) + privateRule + rules.drop(insertAt)
+            val routeMap = LinkedHashMap<String, JsonElement>(route ?: JsonObject(emptyMap()))
+            routeMap["rules"] = JsonArray(withPrivate)
+            if (routeMap["final"]?.let { (it as? JsonPrimitive)?.contentOrNull } == "direct") {
+                routeMap["final"] = JsonPrimitive(DIRECT_TAG)
+            }
+            newRoute = JsonObject(routeMap)
+        }
+
         if (applied.isEmpty()) {
             return Result(configJson, applied = emptyList(), skipped = skipped)
         }
@@ -443,9 +581,10 @@ object NetMergeConfig {
         merged["outbounds"] = JsonArray(
             newOutbounds.filterNot {
                 val t = it.string("tag")
-                t == TAG || clones.values.any { c -> c.string("tag") == t }
-            } + clones.values + balancer,
+                t == TAG || t == DIRECT_TAG || clones.values.any { c -> c.string("tag") == t }
+            } + clones.values + listOfNotNull(directClone) + balancer,
         )
+        newRoute?.let { merged["route"] = it }
         if (endpoints.isNotEmpty()) merged["endpoints"] = JsonArray(newEndpoints)
         return Result(JsonObject(merged).toString(), applied = applied, skipped = skipped, muxStripped = muxStripped)
     }

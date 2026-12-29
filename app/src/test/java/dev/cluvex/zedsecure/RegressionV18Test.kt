@@ -44,31 +44,36 @@ class RegressionV18Test {
     @Test fun xrayDialerProxyInjection() {
         val result = NetMergeConfig.applyXray(xray, 18080)
         assertTrue(result.wired)
-        assertEquals(listOf("proxy", "proxy@0"), result.applied)
+        assertEquals(listOf("proxy", "proxy@0", "zed-netmerge-direct"), result.applied)
         assertEquals(1, result.muxStripped)
         val out = result.json
         // Balancer outbound present, loopback socks on our port.
         assertTrue(out.contains("\"tag\":\"zed-netmerge\""))
         assertTrue(out.contains("\"protocol\":\"socks\""))
         assertTrue(out.contains("\"port\":18080"))
-        // Exactly the two applied outbounds dial through it.
-        assertEquals(2, out.split("\"dialerProxy\":\"zed-netmerge\"").size - 1)
+        // The two proxies plus the v31 direct clone dial through it.
+        assertEquals(3, out.split("\"dialerProxy\":\"zed-netmerge\"").size - 1)
         // Mux stripped so streams can spread across networks.
         assertFalse(out.contains("\"mux\""))
         // Lane and already-chained hop untouched.
         assertTrue(result.skipped.any { it.startsWith("out-profile_lane1") })
         assertTrue(result.skipped.any { it.startsWith("chain-hop") })
-        // Direct/block/dns/fragment never steered.
+        // Original direct/block/dns/fragment never steered
+        // themselves (v31 steers a direct CLONE instead).
         assertFalse(result.applied.any { it in setOf("direct", "block", "dns-out", "fragment") })
     }
 
     @Test fun xrayIdempotentAndRawUnparseableUntouched() {
         val once = NetMergeConfig.applyXray(xray, 18080)
         val twice = NetMergeConfig.applyXray(once.json, 18081)
-        // Second pass: proxy already dials via zed-netmerge, so
-        // nothing new is wired and the string is returned as-is.
-        assertFalse(twice.wired)
-        assertEquals(once.json, twice.json)
+        // Second pass: wiring is kept and the balancer port is
+        // refreshed, without duplicating clones.
+        assertTrue(twice.wired)
+        assertTrue(twice.json.contains("\"port\":18081"))
+        assertEquals(
+            1,
+            twice.json.split("\"tag\":\"zed-netmerge-direct\"").size - 1,
+        )
         val garbage = "not json"
         assertEquals(garbage, NetMergeConfig.applyXray(garbage, 18080).json)
         assertFalse(NetMergeConfig.applyXray(garbage, 18080).wired)
@@ -92,9 +97,9 @@ class RegressionV18Test {
         """.trimIndent()
         val result = NetMergeConfig.applySingBox(singBox, 18080)
         assertTrue(result.wired)
-        assertEquals(listOf("proxy", "wg"), result.applied)
+        assertEquals(listOf("proxy", "wg", "zed-netmerge-direct"), result.applied)
         assertEquals(1, result.muxStripped)
-        assertEquals(2, result.json.split("\"detour\":\"zed-netmerge\"").size - 1)
+        assertEquals(3, result.json.split("\"detour\":\"zed-netmerge\"").size - 1)
         assertTrue(result.json.contains("\"server_port\":18080"))
         assertFalse(result.json.contains("\"multiplex\""))
         assertTrue(result.skipped.any { it.startsWith("app-lane1") })

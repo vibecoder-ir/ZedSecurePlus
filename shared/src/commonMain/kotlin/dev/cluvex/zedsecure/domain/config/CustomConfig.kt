@@ -114,6 +114,49 @@ object CustomConfig {
             protocols.any { it == "freedom" || it == "direct" }
     }
 
+    private val KNOWN_DOH_IPS = mapOf(
+        "cloudflare-dns.com" to "1.1.1.1",
+        "dns.cloudflare.com" to "162.159.61.8",
+        "one.one.one.one" to "1.1.1.1",
+        "dns.google" to "8.8.8.8",
+        "dns.quad9.net" to "9.9.9.9",
+        "doh.opendns.com" to "146.112.41.2",
+        "dns.adguard-dns.com" to "94.140.14.14",
+        "dns.alidns.com" to "223.5.5.5",
+        "doh.pub" to "1.12.12.12",
+        "dns.sb" to "45.11.45.11",
+    )
+
+    /**
+     * First DoH resolver in a raw config's own dns.servers, as
+     * (host, pinned IP), or null. v31: a pure Serverless lane's
+     * DNS rides DoH/443 through the lane (the flow its finalmask
+     * protects); the config's own resolver is proven on that
+     * egress in main mode, so prefer it over a hardcoded one.
+     * Unknown hosts return null (caller falls back) rather than
+     * needing a plaintext lookup to bootstrap.
+     */
+    fun dohResolver(rawJson: String): Pair<String, String>? {
+        val obj = runCatching {
+            json.parseToJsonElement(Jsonc.strip(rawJson))
+        }.getOrNull() as? JsonObject ?: return null
+        val servers = ((obj["dns"] as? JsonObject)?.get("servers") as? JsonArray).orEmpty()
+        for (entry in servers) {
+            val address = when (entry) {
+                is JsonObject -> runCatching {
+                    entry["address"]?.jsonPrimitive?.content
+                }.getOrNull()
+                else -> runCatching { entry.jsonPrimitive.content }.getOrNull()
+            } ?: continue
+            if (!address.startsWith("https://")) continue
+            val host = address.removePrefix("https://")
+                .substringBefore('/').substringBefore(':').trim().lowercase()
+            val ip = KNOWN_DOH_IPS[host] ?: continue
+            return host to ip
+        }
+        return null
+    }
+
     fun tcpProbeable(rawJson: String): Boolean {
         val obj = runCatching { json.parseToJsonElement(Jsonc.strip(rawJson)) }.getOrNull() as? JsonObject
             ?: return false

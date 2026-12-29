@@ -83,6 +83,11 @@ object PerAppFront {
         val rawInjected: Boolean = false,
         val degraded: Boolean = false,
         val degradedReason: String = "",
+        /** Pure Serverless (not MITM): lane DNS is DoH/443
+         *  through the lane (v31), see laneDnsServer. */
+        val pureServerless: Boolean = false,
+        val dohHost: String? = null,
+        val dohIp: String? = null,
     ) {
         val outboundTag: String get() = "app-$profileId"
         val inboundTag: String get() = "app-in-$profileId"
@@ -141,6 +146,8 @@ object PerAppFront {
         serverlessProfileIds: Set<String> = emptySet(),
         rawInjectedProfileIds: Set<String> = emptySet(),
         degradedReasons: Map<String, String> = emptyMap(),
+        pureServerlessProfileIds: Set<String> = emptySet(),
+        dohByProfileId: Map<String, Pair<String, String>> = emptyMap(),
     ): List<Lane> {
         val taken = mutableSetOf<Int>()
         val takenEngine = mutableSetOf<Int>()
@@ -161,6 +168,9 @@ object PerAppFront {
                         profileId !in degradedReasons,
                     degraded = profileId in degradedReasons,
                     degradedReason = degradedReasons[profileId].orEmpty(),
+                    pureServerless = profileId in pureServerlessProfileIds,
+                    dohHost = dohByProfileId[profileId]?.first,
+                    dohIp = dohByProfileId[profileId]?.second,
                 )
             }
     }
@@ -208,6 +218,47 @@ object PerAppFront {
 
     const val DIRECT_TAG = "mhr-direct"
 
+    /**
+     * DNS server object for one lane (v31 root cause): a pure
+     * Serverless lane's outbound is masked freedom — direct
+     * egress whose finalmask only fragments TLS ClientHellos.
+     * Plain DNS to 1.1.1.1:53 (UDP in v29, TCP in v30) has no
+     * ClientHello, leaves direct from Iran and is selectively
+     * poisoned (A54 v30 log: youtubei/redirector -> 10.10.34.36
+     * TTL418, suggestqueries real). Serverless-as-main works
+     * because its own dns-module dials DoH on :443, the one
+     * flow the mask protects. So a pure Serverless lane gets
+     * an https DNS server detouring through its lane, using
+     * the raw config's own DoH resolver when known (proven on
+     * that egress), else Cloudflare. MITM lanes keep the v30
+     * tcp server byte-identical; other lanes keep udp/plain.
+     */
+    internal fun laneDnsServer(lane: Lane, plain: String): JsonObject =
+        if (lane.pureServerless) {
+            buildJsonObject {
+                put("type", "https")
+                put("tag", laneDnsTag(lane.profileId))
+                put("server", lane.dohIp ?: AdultBlock.CLOUDFLARE_DNS_IPS.first())
+                put("server_port", 443)
+                put("path", "/dns-query")
+                putJsonObject("tls") {
+                    put("enabled", true)
+                    put("server_name", lane.dohHost ?: AdultBlock.CLOUDFLARE_DOH_HOST)
+                }
+                put("detour", lane.outboundTag)
+            }
+        } else {
+            buildJsonObject {
+                put("type", if (lane.serverless) "tcp" else "udp")
+                put("tag", laneDnsTag(lane.profileId))
+                put(
+                    "server",
+                    if (lane.serverless) AdultBlock.CLOUDFLARE_DNS_IPS.first() else plain,
+                )
+                put("detour", lane.outboundTag)
+            }
+        }
+
     fun build(
         lanes: List<Lane>,
         defaultXrayPort: Int,
@@ -241,38 +292,7 @@ object PerAppFront {
                     val plain = dnsServers.map { it.trim() }
                         .firstOrNull { it.isNotEmpty() }
                         ?: AdultBlock.CLOUDFLARE_DNS_IPS.first()
-                    lanes.forEach { lane ->
-                        addJsonObject {
-                            // v29 isolation: a Serverless lane never
-                            // inherits the main config's DNS server
-                            // (a MITM main passes its own resolver in
-                            // [dnsServers] for the default route) —
-                            // its names resolve at 1.1.1.1 through
-                            // the lane itself. v30: the query is
-                            // ALWAYS TCP for a Serverless lane,
-                            // under every main (not just MHR):
-                            // UDP/53 through the TCP-only
-                            // Serverless freedom outbound leaves
-                            // direct and gets poisoned (A54 v29
-                            // log: youtubei/ytimg/s.youtube ->
-                            // 10.10.34.36, googlevideo real),
-                            // which is why peered YouTube died
-                            // while the non-peer site loaded.
-                            // Every other lane: unchanged UDP.
-                            put(
-                                "type",
-                                if (lane.serverless) "tcp" else "udp",
-                            )
-                            put("tag", laneDnsTag(lane.profileId))
-                            put(
-                                "server",
-                                if (lane.serverless) {
-                                    AdultBlock.CLOUDFLARE_DNS_IPS.first()
-                                } else plain,
-                            )
-                            put("detour", lane.outboundTag)
-                        }
-                    }
+                    lanes.forEach { lane -> add(laneDnsServer(lane, plain)) }
                 }
                 if (lanes.isNotEmpty()) putJsonArray("rules") {
                     lanes.forEach { lane ->
@@ -512,27 +532,7 @@ object PerAppFront {
             }
         val mergedDns = JsonObject(buildMap<String, JsonElement> {
             dns?.let { putAll(it) }
-            put("servers", JsonArray(dnsServers + lanes.map { lane ->
-                buildJsonObject {
-                    // v30: Serverless lane DNS is TCP under
-                    // every main, sing-box included — UDP/53
-                    // through its TCP-only freedom outbound
-                    // leaves direct and gets poisoned (see
-                    // build). Other lanes: unchanged UDP.
-                    put("type", if (lane.serverless) "tcp" else "udp")
-                    put("tag", laneDnsTag(lane.profileId))
-                    // v29: Serverless lane resolves at 1.1.1.1
-                    // through its lane, never at the main
-                    // config's resolver (see build).
-                    put(
-                        "server",
-                        if (lane.serverless) {
-                            AdultBlock.CLOUDFLARE_DNS_IPS.first()
-                        } else plainDns,
-                    )
-                    put("detour", lane.outboundTag)
-                }
-            }))
+            put("servers", JsonArray(dnsServers + lanes.map { laneDnsServer(it, plainDns) }))
             put("rules", JsonArray(dnsRules + lanes.map { lane ->
                 buildJsonObject {
                     putJsonArray("package_name") { lane.packages.forEach { add(it) } }

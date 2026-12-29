@@ -438,6 +438,8 @@ class StartPlanner(context: Context) {
         // engine front carries the injected inbound and
         // registerRawLanes registers it eager in both lazy modes.
         val serverlessLaneIds = mutableSetOf<String>()
+        val pureServerlessLaneIds = mutableSetOf<String>()
+        val dohByLaneId = mutableMapOf<String, Pair<String, String>>()
         val rawInjectedLaneIds = mutableSetOf<String>()
         for (id in profileIds) {
             if (id in degradedReasons) continue
@@ -447,6 +449,17 @@ class StartPlanner(context: Context) {
                 } == true
             ) {
                 serverlessLaneIds += id
+                // v31: pure Serverless (not MITM) lane DNS is
+                // DoH/443 through the lane; carry the config's
+                // own resolver so the phone log proves the path.
+                val raw = p.rawPayload()
+                if (raw != null &&
+                    dev.cluvex.zedsecure.domain.config.CustomConfig.isServerless(raw)
+                ) {
+                    pureServerlessLaneIds += id
+                    dev.cluvex.zedsecure.domain.config.CustomConfig
+                        .dohResolver(raw)?.let { dohByLaneId[id] = it }
+                }
             }
             if (engineKindOf(p) !in ENGINE_LANE_KINDS &&
                 (p.linkServer != null || p.isCustom)
@@ -457,6 +470,12 @@ class StartPlanner(context: Context) {
         if (serverlessLaneIds.isNotEmpty()) {
             LogBus.append(
                 "I/PerAppDns: stage=serverless-lane own-dns-kept lanes=$serverlessLaneIds",
+            )
+        }
+        for (id in pureServerlessLaneIds) {
+            LogBus.append(
+                "I/PerAppDns: stage=serverless-lane doh=" +
+                    (dohByLaneId[id]?.first ?: "cloudflare-dns.com") + " lane=$id",
             )
         }
         if (rawInjectedLaneIds.isNotEmpty()) {
@@ -472,6 +491,7 @@ class StartPlanner(context: Context) {
         return LanePlan.Ok(
             PerAppFront.lanes(
                 assignments, serverlessLaneIds, rawInjectedLaneIds, degradedReasons,
+                pureServerlessLaneIds, dohByLaneId,
             ),
         )
     }
