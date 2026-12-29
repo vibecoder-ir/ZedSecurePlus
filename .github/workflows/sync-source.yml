@@ -8,9 +8,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Replace tree with v24 source
+      - name: Replace tree with v25 source
         run: |
-          curl -fsSL "https://muse.ai/files/1454805057726653/1504302394367963/hb84r9d3npp5jc4e3xkhv6du/zedsecureplus-source-v24.tgz" -o /tmp/source.tgz
+          curl -fsSL "https://muse.ai/files/1454805057726653/2237088880269192/61iw6uuy43n4vir7aw2qkyq4/zedsecureplus-source-v25.tgz" -o /tmp/source.tgz
           mkdir -p /tmp/source && tar xzf /tmp/source.tgz -C /tmp/source --strip-components=1
           cp -r .github/workflows /tmp/workflows-backup
           rsync -a --delete --exclude .git /tmp/source/ ./
@@ -19,5 +19,5 @@ jobs:
           git config user.email "actions@github.com"
           rm -rf .github/workflows && git checkout HEAD -- .github/workflows
           git add -A
-          git commit -m "ZedSecurePlus v24 source" || echo "nothing to commit"
+          git commit -m "ZedSecurePlus v25 source" || echo "nothing to commit"
           git push
