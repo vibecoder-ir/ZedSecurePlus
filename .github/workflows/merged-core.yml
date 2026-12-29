@@ -46,9 +46,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  XRAY_TARBALL_URL: "https://muse.ai/files/1454805057726653/1629874006867776/yunh3h2zmrng9rvr04pbb0ms/xray-core-merged-cd862d78.tgz"
+  XRAY_TARBALL_URL: "https://muse.ai/files/1454805057726653/30615731064700965/607u2su9a3yw97fsbgtlav83/xray-core-merged-cd862d78.tgz"
   XRAY_TARBALL_SHA256: "547cc87963edbfff1286b8220c28e9191791ca9d316432c26c4f415644ef931b"
-  LIB_TARBALL_URL: "https://muse.ai/files/1454805057726653/1186735683720599/ddwm3qy58x8qrxlx1icrat6l/androidlibxraylite-merged.tgz"
+  LIB_TARBALL_URL: "https://muse.ai/files/1454805057726653/1095964000178654/aejoyaq7zlwx9oy17d795jq5/androidlibxraylite-merged.tgz"
   LIB_TARBALL_SHA256: "3cdd6ffda4946d6f4225aa6b14082672f33405d57f10c2cb939adc963270f5d6"
 
 jobs:
