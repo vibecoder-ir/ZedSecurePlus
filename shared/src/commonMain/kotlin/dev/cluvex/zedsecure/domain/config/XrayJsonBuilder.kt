@@ -1097,8 +1097,11 @@ object XrayJsonBuilder {
                                 "sniffing",
                                 sniffingBlock(
                                     options,
-                                    routeOnlyOverride = true
-                                        .takeIf { app.tag in mitmExtrasByAppTag },
+                                    routeOnlyOverride = true.takeIf {
+                                        app.tag in mitmExtrasByAppTag ||
+                                            options.customRuleOutbounds[app.outboundTag]
+                                                ?.let { CustomConfig.isMitmOrServerless(it) } == true
+                                    },
                                 ),
                             )
                         })
@@ -1203,7 +1206,7 @@ object XrayJsonBuilder {
                         )
                     }
                     if (localDnsActive(options)) options.appInbounds
-                        .filter { !it.blocked && it.outboundTag !in serverlessLaneTags }
+                        .filter { !it.blocked } // v26: serverless lane DNS must not go plain UDP/53 direct (DPI poison 10.10.34.36)
                         .forEach { app ->
                             addJsonObject {
                                 put("type", "field")
@@ -2164,7 +2167,7 @@ object XrayJsonBuilder {
             // exactly like the per-app front treats it.
             // Non-serverless raw + non-serverless lane keeps the
             // hijack into its forced-Cloudflare module.
-            val dnsRule = if (serverless || laneIsServerless(app) || app.blocked) emptyList() else listOf(buildJsonObject {
+            val dnsRule = if (app.blocked) emptyList() // v26 poison fix else listOf(buildJsonObject {
                 put("type", "field")
                 putJsonArray("inboundTag") { add(app.tag) }
                 put("port", "53")

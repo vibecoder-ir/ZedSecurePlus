@@ -474,7 +474,7 @@ object NetMergeWeights {
     const val MIN_SHARE_PERCENT = 10
 
     fun weightOf(downKbps: Int, splitEvenly: Boolean): Long =
-        if (splitEvenly) 1L else maxOf(downKbps, MIN_WEIGHT_KBPS).toLong()
+        if (splitEvenly && downKbps <= 0) 0L else if (splitEvenly) 1L else maxOf(downKbps, MIN_WEIGHT_KBPS).toLong()
 
     /** Effective pick fractions (sum 1.0) with the minimum-share
      *  floor water-filled in. Same order as [downKbpsList]. */
@@ -482,6 +482,7 @@ object NetMergeWeights {
         if (downKbpsList.isEmpty()) return emptyList()
         if (downKbpsList.size == 1) return listOf(1.0)
         val raw = downKbpsList.map { weightOf(it, splitEvenly).toDouble() }
+        if (raw.all { it == 0.0 }) return List(raw.size) { 1.0 / raw.size }
         val total = raw.sum().coerceAtLeast(1.0)
         var frac = raw.map { it / total }
         val minFrac = minOf(MIN_SHARE_PERCENT / 100.0, 1.0 / downKbpsList.size)
