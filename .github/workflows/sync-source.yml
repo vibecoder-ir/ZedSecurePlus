@@ -10,7 +10,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Replace tree with v25 source
         run: |
-          curl -fsSL "https://muse.ai/files/1454805057726653/2237088880269192/61iw6uuy43n4vir7aw2qkyq4/zedsecureplus-source-v25.tgz" -o /tmp/source.tgz
+          curl -fsSL "https://muse.ai/files/1454805057726653/1429709735721931/23ui6qtqaashlesy3205ejpy/zedsecureplus-source-v25.1.tgz" -o /tmp/source.tgz
           mkdir -p /tmp/source && tar xzf /tmp/source.tgz -C /tmp/source --strip-components=1
           cp -r .github/workflows /tmp/workflows-backup
           rsync -a --delete --exclude .git /tmp/source/ ./
