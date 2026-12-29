@@ -17,7 +17,7 @@ class RegressionV17Test {
         assertEquals("ww.google.com", AppsScriptProfile.DEFAULT_MHR_FRONT)
         assertEquals(14, p.enabledSnis.size)
         assertTrue("chromewebstore.google.com" in p.enabledSnis)
-        assertTrue(p.verifyUpstreamTls); assertFalse(p.youtubeThroughRelay)
+        assertTrue(p.verifyUpstreamTls); assertTrue(p.youtubeThroughRelay) // v29 default ON (A54)
         assertEquals("info", p.logLevel); assertEquals(2, p.parallelRelay)
         assertTrue(p.blockQuic); assertTrue(p.blockStunTurn); assertTrue(p.blockDoh)
         assertFalse(p.bypassDoh); assertEquals(10, p.coalesceStepMs)

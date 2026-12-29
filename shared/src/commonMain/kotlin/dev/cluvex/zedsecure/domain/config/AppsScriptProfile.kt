@@ -43,7 +43,11 @@ data class AppsScriptProfile(
     val enabledSnis: List<String> = DEFAULT_SNI_POOL,
     val customSnis: List<String> = emptyList(),
     val verifyUpstreamTls: Boolean = true,
-    val youtubeThroughRelay: Boolean = false,
+    // v29: default ON — A54-proven YouTube only loads through the
+    // relay; the direct SNI-rewrite path fails. A stored explicit
+    // false is preserved (serialization), only new/reset/import
+    // profiles get the default.
+    val youtubeThroughRelay: Boolean = true,
     val logLevel: String = "info",
     val parallelRelay: Int = 2,
     val blockQuic: Boolean = true,

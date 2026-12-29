@@ -4,7 +4,7 @@
   <img src="docs/assets/icon.png" width="104" alt="ZedSecure">
 </p>
 
-<h1 align="center">ZedSecure</h1>
+<h1 align="center">ZedSecurePlus</h1>
 
 <p align="center">همهٔ راه‌های عبور، در یک برنامه.</p>
 
@@ -57,12 +57,41 @@ ZedSecure یک کلاینت VPN و پروکسی برای اندروید، لین
 - تست سرعت، یافتن MTU، اسکنر DNS و لاگ زنده
 - طراحی Material 3 Expressive، روشن و تاریک، به فارسی، انگلیسی، روسی و چینی
 
+## قابلیت‌های این نسخه
+
+- **کانفیگ اختصاصی برای هر برنامه:** هر اپ می‌تواند کانفیگ جدا داشته باشد
+  (لینک Xray، کانفیگ Serverless/MITM، MASQUE/Aether و بقیهٔ موتورها) و فقط
+  هنگام استفاده از همان اپ روشن شود. انتخاب اپ هم از صفحهٔ Per-app ممکن است
+  هم از «Apps for this config» در تنظیمات خودِ کانفیگ؛ هر دو روی یک ذخیرهٔ
+  مشترک‌اند و با هم همگام می‌مانند، همراه با جستجو.
+- **NetMerge (وای‌فای + دیتای موبایل با هم):** هستهٔ واقعی Go پروژهٔ
+  [net-merge/android](https://github.com/net-merge/android) (MIT، Rohit Mahto
+  و SenseiRedsmoke) به‌صورت SOCKS5 محلی اجرا می‌شود؛ اتصال‌های سرور کانفیگ
+  بین وای‌فای و دیتا پخش و هر اتصال روی یک شبکه پین می‌شود (TCP و UDP)،
+  با آمار هر شبکه و جابه‌جایی هنگام قطعی. این پخش اتصال است، نه چسباندن
+  یک اتصال واحد.
+- **MasterHttpRelay (MHR) و MITM:** رلهٔ Apps Script با همهٔ تنظیمات mhrv-rs
+  (front و SNI، google_ip، parallel_relay، مسدودکردن QUIC/STUN/DoH،
+  coalesce، upstream SOCKS5 و تقسیم اپ‌ها)، «ارسال یوتیوب از رله» به‌صورت
+  پیش‌فرض روشن، و CA شخصی جدا برای هرکدام: `mycert.*` برای MITM و
+  `mhr-ca.*` برای MHR، با ذخیره در Downloads و نمایش وضعیت نصب.
+- **Serverless هم به‌عنوان اصلی هم lane هر اپ**، با DNS خودش؛ DNS و QUIC
+  lane سرورلس از کانفیگ اصلی جدا نگه داشته می‌شود (حتی زیر MITM/MHR).
+- **مسدودسازی همیشه‌روشن محتوای بزرگسال فقط با routing**
+  (geosite/keyword/regex؛ بدون family DNS و بدون کلید خاموش)، فایل geo
+  سفارشی کنار geoip/geosite، وارد/خارج‌کردن بکاپ متنی، و همهٔ تنظیمات
+  PattNG واقعاً مؤثر، نه تزئینی.
+
 ## دانلود
 
-**اندروید:** از [گوگل پلی](https://play.google.com/store/apps/details?id=com.zedsecure.vpn)، یا
-APK مخصوص دستگاهتان از [Releases](https://github.com/CluvexStudio/ZedSecure/releases/latest)
-(`arm64-v8a` برای تقریباً همهٔ گوشی‌ها، `armeabi-v7a` برای گوشی‌های قدیمی‌تر، `x86` و `x86_64` برای تبلت‌های اینتلی،
-کروم‌بوک‌ها و شبیه‌سازها).
+**ریلیزهای ZedSecurePlus:** APK را از صفحهٔ
+[Releases](https://github.com/vibecoder-ir/ZedSecurePlus/releases) همین مخزن
+بگیرید (`arm64-v8a` برای تقریباً همهٔ گوشی‌ها). در هر ریلیز نسخه، حجم و
+SHA-256 نوشته شده؛ روی نسخهٔ قبلی نصب کنید تا کانفیگ‌ها و لاگین‌ها بمانند.
+
+نسخهٔ اصلی ZedSecure (بدون افزوده‌های این فورک) در
+[گوگل پلی](https://play.google.com/store/apps/details?id=com.zedsecure.vpn) و
+[Releases مخزن اصلی](https://github.com/CluvexStudio/ZedSecure/releases/latest) است.
 
 **لینوکس:** فایل `.deb`، `.rpm`، `.AppImage` یا `.tar.gz` برای x86_64 یا ARM64 از Releases. روی آرچ لینوکس، بستهٔ
 [`zedsecure-bin`](https://aur.archlinux.org/packages/zedsecure-bin) که کاربران ساخته‌اند در AUR هست:
@@ -91,6 +120,17 @@ APK مخصوص دستگاهتان از [Releases](https://github.com/CluvexStudi
 [`tools/cores.txt`](tools/cores.txt) نشان می‌دهد هر نسخه کدام بیلد را برمی‌دارد. زدن تگ `v*` نسخهٔ
 اندروید و همهٔ نسخه‌های دسکتاپ را در CI می‌سازد و همه را در یک ریلیز می‌گذارد؛ اندروید و دسکتاپ یک
 شمارهٔ نسخه دارند.
+
+## حقوق سازندگان
+
+همهٔ پروژه‌های بالادستی استفاده‌شده در این برنامه، سازنده/صاحب و لایسنس
+هرکدام، تک‌تک در [NOTICE.md](NOTICE.md) آمده است؛ متن کامل اطلاعیه‌های
+شخص ثالث در [NOTICE](NOTICE) است و همین فهرست داخل برنامه هم در
+تنظیمات ← درباره ← «حقوق سازندگان» دیده می‌شود. حق هر سازنده سر جاش
+است و هیچ اطلاعیهٔ کپی‌رایت یا لایسنسی حذف نشده. پروژه‌هایی که فقط
+مکانیزمشان مطالعه شده (مثل DataProxy و Veloce و sing-box-lx و AvaRoute و
+Moblink) کدی به این برنامه نداده‌اند و به‌عنوان استفاده‌شده نام برده
+نمی‌شوند.
 
 ## سپاسگزاری
 

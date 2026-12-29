@@ -243,9 +243,29 @@ object PerAppFront {
                         ?: AdultBlock.CLOUDFLARE_DNS_IPS.first()
                     lanes.forEach { lane ->
                         addJsonObject {
-                            put("type", "udp")
+                            // v29 isolation: a Serverless lane never
+                            // inherits the main config's DNS server
+                            // (a MITM main passes its own resolver in
+                            // [dnsServers] for the default route) —
+                            // its names resolve at 1.1.1.1 through
+                            // the lane itself. Under an MHR main the
+                            // query is TCP: UDP/53 through the
+                            // TCP-only Serverless freedom outbound
+                            // leaves direct and gets poisoned, which
+                            // is why YouTube (many googlevideo
+                            // names) died while other apps loaded.
+                            // Every other lane/main: unchanged UDP.
+                            put(
+                                "type",
+                                if (lane.serverless && mhr != null) "tcp" else "udp",
+                            )
                             put("tag", laneDnsTag(lane.profileId))
-                            put("server", plain)
+                            put(
+                                "server",
+                                if (lane.serverless) {
+                                    AdultBlock.CLOUDFLARE_DNS_IPS.first()
+                                } else plain,
+                            )
                             put("detour", lane.outboundTag)
                         }
                     }
@@ -492,7 +512,15 @@ object PerAppFront {
                 buildJsonObject {
                     put("type", "udp")
                     put("tag", laneDnsTag(lane.profileId))
-                    put("server", plainDns)
+                    // v29: Serverless lane resolves at 1.1.1.1
+                    // through its lane, never at the main
+                    // config's resolver (see build).
+                    put(
+                        "server",
+                        if (lane.serverless) {
+                            AdultBlock.CLOUDFLARE_DNS_IPS.first()
+                        } else plainDns,
+                    )
                     put("detour", lane.outboundTag)
                 }
             }))

@@ -443,18 +443,21 @@ reimplemented in this repository) and used through AmneziaWG junk
 packets. Amnezia and Cloudflare are trademarks of their owners;
 this project is not affiliated with or endorsed by either.
 
-net-merge (approach)
---------------------
-Source: net-merge/android
-License: MIT
+net-merge/android
+-----------------
+Source: https://github.com/net-merge/android
+Authors: Rohit Mahto and SenseiRedsmoke (and contributors)
+License: MIT (full text in native/netmerge/LICENSE, kept with the code)
 
-No net-merge code is shipped. Its approach — requestNetwork per
-transport to keep Wi-Fi and cellular up at once, pinning each
-outgoing socket to one network (android_setsocknetwork /
-Network.bindSocket), and a weighted per-connection SOCKS5
-balancer — was studied and reimplemented in pure Kotlin in
-NetMergeController/NetMergeConfig (no Go/gVisor core). See
-docs/net-merge.md.
+The upstream Go Balancer/Scheduler core is copied into
+native/netmerge (copyright notices preserved) and built as the
+libnetmerge.so process: a local SOCKS5 front-end (CONNECT + UDP
+ASSOCIATE) that pins each config-server connection to Wi-Fi or
+cellular with android_setsocknetwork and resolves the server name
+on the pinned network. The upstream TUN/gVisor front is not used —
+Android allows one TUN and it belongs to ZedSecure's routing.
+Kotlin supplies the networks (requestNetwork per transport) and
+reads back per-network stats. See docs/net-merge.md and NOTICE.md.
 
 PattNG / v2rayNG / Serverless-for-Iran / MITM-DomainFronting
 -------------------------------------------------------------

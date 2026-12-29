@@ -2167,8 +2167,20 @@ object XrayJsonBuilder {
             // exactly like the per-app front treats it.
             // Non-serverless raw + non-serverless lane keeps the
             // hijack into its forced-Cloudflare module.
-            // v26 poison fix: serverless lane DNS via dns-out, not plain UDP/53
-            val dnsRule = if (app.blocked) emptyList() else listOf(buildJsonObject {
+            // v29 isolation (A54: YouTube via a Serverless lane died
+            // under a MITM/MHR main, everything else fine): a
+            // Serverless lane — or any lane on a Serverless/MITM
+            // main — never gets the port-53 rule into the MAIN
+            // config's dns-out/dns-module. That hijack resolved the
+            // lane app's names (youtubei/googlevideo) through the
+            // main MITM resolver instead of the lane. No rule here:
+            // the generic lane rule below claims port 53 like any
+            // other port, so lane DNS rides the lane outbound —
+            // exactly the assemble() path (v27). Non-serverless
+            // main + non-serverless lane keeps the hijack unchanged.
+            val dnsRule = if (app.blocked || laneIsServerless(app) || serverless) {
+                emptyList()
+            } else listOf(buildJsonObject {
                 put("type", "field")
                 putJsonArray("inboundTag") { add(app.tag) }
                 put("port", "53")
@@ -2323,7 +2335,9 @@ object XrayJsonBuilder {
                                     sniffingBlock(
                                         options,
                                         routeOnlyOverride = true.takeIf {
-                                            app.tag in mitmExtrasByAppTag
+                                            // v29: serverless lane too (assemble parity):
+                                            // sniff for routing/adult only, keep IP dest.
+                                            app.tag in mitmExtrasByAppTag || laneIsServerless(app)
                                         },
                                     ),
                                 )
@@ -2392,7 +2406,9 @@ object XrayJsonBuilder {
                                 sniffingBlock(
                                     options,
                                     routeOnlyOverride = true.takeIf {
-                                        app.tag in mitmExtrasByAppTag
+                                        // v29: serverless lane too (assemble parity):
+                                        // sniff for routing/adult only, keep IP dest.
+                                        app.tag in mitmExtrasByAppTag || laneIsServerless(app)
                                     },
                                 ),
                             )

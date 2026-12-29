@@ -43,6 +43,16 @@ full license texts live in each upstream repo and in the preserved `NOTICE` file
 | Framework7 Icons | Vladimir Kharlampidi | MIT | آیکن‌ها |
 | Kyant backdrop | Kyant0 | Apache-2.0 | Liquid Glass |
 | trickest/resolvers | Trickest | MIT | لیست DNS |
+| Zyrln | ajavadinezhad | MIT | رلهٔ Apps Script (حالت tunnel/fetch) |
+| Iran-v2ray-rules (geo) | FDeghy | (see upstream) | فایل‌های geoip/geosite |
+| JNA | Java Native Access project | Apache-2.0 | دسکتاپ ویندوز |
+| OpenSSL / libevent / zlib | OpenSSL project / libevent project / Jean-loup Gailly و Mark Adler | Apache-2.0 / BSD-3-Clause / zlib | لینک‌شده در Tor |
+| KCP / smux / uTLS | xtaci / xtaci / Refraction Networking | MIT / MIT / BSD-3-Clause | انتقال هسته |
+| JSch / Bouncy Castle / ZXing / SnakeYAML Engine | mwiede (JSch) / Legion of the Bouncy Castle / ZXing authors / SnakeYAML authors | BSD-3-Clause / MIT / Apache-2.0 / Apache-2.0 | SSH، رمزنگاری، QR، YAML |
+| Compose Native Tray | kdroidFilter | MIT | آیکن سینی دسکتاپ لینوکس |
+| Android Easter Egg (Landroid) | Android Open Source Project | Apache-2.0 | طراحی مینی‌گیم مخفی (پیاده‌سازی اصلی، بدون کد AOSP) |
+| miekg/dns، pion/turn و وابستگی‌های Go هستهٔ ادغام‌شده | miekg، Pion و سازندگانشان | MIT / BSD-3-Clause و لایسنس‌های خودشان | وابستگی‌های هسته (go.mod) |
+| Kotlin / Compose / AndroidX، Coil، OkHttp، Material Kolor، Reorderable | JetBrains و Google، Coil contributors، Square، Jordon de Hoog، Calvin Liang | Apache-2.0 | کتابخانه‌های برنامه |
 | فونت‌ها: Inter, Estedad, Archivo, Geist Mono, Google Sans Flex | سازندگانشان | SIL OFL 1.1 | فونت |
 
 نام‌ها و نشان‌های تجاری (Mozilla/Firefox, Cloudflare/WARP, Amnezia, VPN Gate و…)

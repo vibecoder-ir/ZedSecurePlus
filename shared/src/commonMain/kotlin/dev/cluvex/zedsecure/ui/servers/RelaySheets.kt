@@ -93,7 +93,7 @@ fun AppsScriptSheet(
     var customSniText by remember { mutableStateOf("") }
     var sniResults by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var verifyTls by remember { mutableStateOf(initial?.verifyUpstreamTls ?: true) }
-    var youtubeRelay by remember { mutableStateOf(initial?.youtubeThroughRelay ?: false) }
+    var youtubeRelay by remember { mutableStateOf(initial?.youtubeThroughRelay ?: true) }
     var logLevel by remember { mutableStateOf(initial?.logLevel ?: "info") }
     var parallelRelay by remember { mutableStateOf((initial?.parallelRelay ?: 2).toFloat()) }
     var blockQuic by remember { mutableStateOf(initial?.blockQuic ?: true) }

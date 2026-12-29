@@ -286,13 +286,48 @@ the mechanism was studied and the code written here; that is stated explicitly.
 - Speed test, MTU finder, DNS resolver scanner and a live log
 - Material 3 Expressive, light and dark, in English, Persian, Russian and Chinese
 
+## Features added in this build line
+
+On top of everything above, the current ZedSecurePlus build line adds:
+
+- **Per-app dedicated configs**: every app can have its own config
+  (any engine as a lane — Xray links, Serverless/MITM raw configs,
+  MASQUE/Aether and the other engines), started lazily when the app
+  is used. Apps can be assigned from the Per-app page **or** from a
+  config's own "Apps for this config" picker; both write the same
+  assignment store and stay in sync, with search.
+- **NetMerge (Wi-Fi + mobile data together)**: the real
+  [net-merge/android](https://github.com/net-merge/android) Go
+  Balancer core (MIT, Rohit Mahto + SenseiRedsmoke) runs as a local
+  SOCKS5 process; config-server connections are spread across Wi-Fi
+  and cellular and pinned per connection (TCP and UDP), with
+  per-network stats and failover. It is connection spreading, not
+  single-connection bonding.
+- **MasterHttpRelay (MHR) / MITM**: Apps Script relay with the full
+  mhrv-rs setting set (front/SNI pool, google_ip, parallel_relay,
+  block QUIC/STUN/DoH, coalesce, upstream SOCKS5, app split),
+  YouTube-through-relay on by default, and separate personal CAs —
+  `mycert.*` for MITM, `mhr-ca.*` for MHR — each saveable to
+  Downloads with its installed status shown.
+- **Serverless as main and as per-app lane**, keeping its own DNS;
+  a Serverless lane's DNS and QUIC handling are isolated from the
+  main config (including under a MITM/MHR main).
+- **Always-on adult block, routing-only** (geosite/keyword/regex;
+  no family DNS, no off switch), custom geo assets next to
+  geoip/geosite, plaintext backup import/export, and every PattNG
+  setting wired to real behaviour rather than decoration.
+
 ## Download
+
+**ZedSecurePlus releases:** download the APK from this repository's
+[Releases](https://github.com/vibecoder-ir/ZedSecurePlus/releases)
+page (`arm64-v8a` for almost every phone). Each release lists its
+version, size and SHA-256; install over the previous build to keep
+configs and logins.
 
 Upstream ZedSecure releases (without this fork's additions) are on
 [Google Play](https://play.google.com/store/apps/details?id=com.zedsecure.vpn)
 and in the [original repository's releases](https://github.com/CluvexStudio/ZedSecure/releases/latest).
-This fork currently publishes arm64 debug artifacts from its `debug-apk`
-GitHub Actions workflow rather than releases.
 
 ## Building
 
@@ -309,6 +344,15 @@ Gradle runs. Upstream engines are built in
 [`tools/cores.txt`](tools/cores.txt) names the build each release takes.
 
 ## Credits
+
+Every upstream project used in this app, its author/owner and its
+licence is listed in [NOTICE.md](NOTICE.md); full third-party
+notices are in [NOTICE](NOTICE) and the same credits are shown
+in-app under Settings → About → حقوق سازندگان. Every creator keeps
+their rights; no upstream copyright or licence notice is removed.
+Projects that were only studied for their mechanism (DataProxy,
+Veloce, sing-box-lx, AvaRoute, Moblink and similar) contributed no
+code and are not credited as used.
 
 Original app: [ZedSecure by CluvexStudio](https://github.com/CluvexStudio/ZedSecure).
 The DNSTT/VayDNS tunnel ideas and DNS-pool design come from
