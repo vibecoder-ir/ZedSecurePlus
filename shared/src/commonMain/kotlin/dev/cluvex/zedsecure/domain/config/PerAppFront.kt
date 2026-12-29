@@ -37,14 +37,18 @@ import kotlinx.serialization.json.putJsonObject
  * Only system-VPN-only mains (OpenConnect, system IKEv2 — no local
  * SOCKS to route the default lane through) cannot host lanes.
  *
- * DNS: deliberately no hijack-dns, and no cloudflare-dns DoH in
- * the front at all. DNS packets are ordinary flows, so the
- * package rule sends each app's DNS through its own config's Xray
- * inbound, where that config handles it (a Serverless lane keeps
- * its own DNS through its lane outbound). Hijacking in sing-box —
- * or the front's own DoH resolver detouring via the default lane —
- * resolved through the default config and died EOF 1.1.1.1:443
- * on a Serverless main/lane (leak/mismatch besides).
+ * DNS: deliberately no hijack-dns route rule, and no
+ * cloudflare-dns DoH in the front at all. But the TUN stack
+ * still intercepts app DNS packets itself (v23 A54 log: 243
+ * "inbound DNS packet" + dns exchanged/strategy-rejected, zero
+ * package route matches for DNS) and answers them from the
+ * front's dns module — package route rules never see DNS. So
+ * each lane gets its own plain DNS server detouring through
+ * its lane outbound plus a package_name DNS rule; without it
+ * every lane app resolved through the DEFAULT lane (dead when
+ * the main is MHR-403, a leak/mismatch besides). Unassigned
+ * apps keep the default detour. No DoH anywhere: that dial
+ * died EOF 1.1.1.1:443 through a Serverless main/lane.
  */
 object PerAppFront {
 
@@ -85,6 +89,11 @@ object PerAppFront {
     }
 
     const val DEFAULT_TAG = "app-default"
+
+    /** Per-lane plain DNS server tag prefix (see build DNS). */
+    const val LANE_DNS_PREFIX = "dns-lane-"
+
+    fun laneDnsTag(profileId: String): String = LANE_DNS_PREFIX + profileId
 
     /**
      * Lane inbound ports live in 24100..25099: clear of every
@@ -215,18 +224,42 @@ object PerAppFront {
         val root = buildJsonObject {
             putJsonObject("log") { put("level", "info") }
             putJsonObject("dns") {
-                // Only sing-box's own resolution; app DNS flows are
-                // routed per package below, never hijacked. Plain
-                // UDP DNS detouring through the default Xray lane —
-                // NOT cloudflare-dns DoH: that 1.1.1.1:443 dial
-                // died EOF through a Serverless main/lane, and the
-                // default config's own port-53 handling resolves
-                // plain DNS from there anyway.
+                // The TUN stack intercepts app DNS and this module
+                // answers it (see header): plain UDP DNS only, NOT
+                // cloudflare-dns DoH (died EOF 1.1.1.1:443 through
+                // a Serverless main/lane). Default server detours
+                // through the default lane; each assigned lane
+                // gets its own server detouring through ITS lane
+                // outbound, claimed by a package_name DNS rule —
+                // a Serverless lane's DNS then rides the lane
+                // itself, never the (possibly dead) main.
                 putJsonArray("servers") {
                     SingBoxConfigs.plainDnsServers(
                         detour = DEFAULT_TAG,
                         servers = dnsServers,
                     ).forEach { add(it) }
+                    val plain = dnsServers.map { it.trim() }
+                        .firstOrNull { it.isNotEmpty() }
+                        ?: AdultBlock.CLOUDFLARE_DNS_IPS.first()
+                    lanes.forEach { lane ->
+                        addJsonObject {
+                            put("type", "udp")
+                            put("tag", laneDnsTag(lane.profileId))
+                            put("server", plain)
+                            put("detour", lane.outboundTag)
+                        }
+                    }
+                }
+                if (lanes.isNotEmpty()) putJsonArray("rules") {
+                    lanes.forEach { lane ->
+                        addJsonObject {
+                            putJsonArray("package_name") {
+                                lane.packages.forEach { add(it) }
+                            }
+                            put("action", "route")
+                            put("server", laneDnsTag(lane.profileId))
+                        }
+                    }
                 }
                 put("final", AdultBlock.SINGBOX_DNS_TAG)
                 // IPv6 off: sing-box's own resolution must not hand
@@ -267,6 +300,29 @@ object PerAppFront {
                     // lane can claim the flow. The Xray lane behind it
                     // applies the same rule again as its first rule.
                     add(SingBoxConfigs.adultRule())
+                    // Lane rules BEFORE the MHR front blocks/split
+                    // below: an assigned app always takes its lane.
+                    // MHR's global QUIC/STUN/DoH rejects and its
+                    // app-split used to claim lane packages first
+                    // (split -> default/direct, never the lane).
+                    // Serverless lanes are TCP-only raw configs: YouTube
+                    // QUIC (UDP/443) routed into the lane blackholes and
+                    // the app never loads (A54 log: sniffed quic
+                    // youtubei/ytimg/googlevideo -> serverless lane).
+                    // Reject UDP/443 for those packages only so the app
+                    // falls back to TCP/TLS through the lane.
+                    lanes.filter { it.serverless }.forEach { lane ->
+                        addJsonObject {
+                            putJsonArray("package_name") { lane.packages.forEach { add(it) } }
+                            put("network", "udp"); put("port", 443); put("action", "reject")
+                        }
+                    }
+                    lanes.forEach { lane ->
+                        addJsonObject {
+                            putJsonArray("package_name") { lane.packages.forEach { add(it) } }
+                            put("outbound", lane.outboundTag)
+                        }
+                    }
                     if (mhr != null) {
                         if (mhr.blockQuic) addJsonObject {
                             put("network", "udp"); put("port", 443); put("action", "reject")
@@ -317,24 +373,6 @@ object PerAppFront {
                                     put("outbound", DIRECT_TAG)
                                 }
                             }
-                        }
-                    }
-                    // Serverless lanes are TCP-only raw configs: YouTube
-                    // QUIC (UDP/443) routed into the lane blackholes and
-                    // the app never loads (A54 log: sniffed quic
-                    // youtubei/ytimg/googlevideo -> serverless lane).
-                    // Reject UDP/443 for those packages only so the app
-                    // falls back to TCP/TLS through the lane.
-                    lanes.filter { it.serverless }.forEach { lane ->
-                        addJsonObject {
-                            putJsonArray("package_name") { lane.packages.forEach { add(it) } }
-                            put("network", "udp"); put("port", 443); put("action", "reject")
-                        }
-                    }
-                    lanes.forEach { lane ->
-                        addJsonObject {
-                            putJsonArray("package_name") { lane.packages.forEach { add(it) } }
-                            put("outbound", lane.outboundTag)
                         }
                     }
                     if (!ipv6) {
@@ -428,8 +466,48 @@ object PerAppFront {
                 put("outbound", lane.outboundTag)
             }
         }
+        // Lane DNS (same as build): the TUN stack answers app DNS
+        // from the dns module, so lane packages need a DNS rule
+        // to a plain server detouring through their lane outbound
+        // or they resolve through the main config. Existing lane
+        // servers/rules are replaced, never duplicated.
+        val dns = root["dns"] as? JsonObject
+        val dnsServers = (dns?.get("servers") as? JsonArray).orEmpty()
+            .filterNot {
+                ((it as? JsonObject)?.string("tag") ?: "")
+                    .startsWith(LANE_DNS_PREFIX)
+            }
+        val plainDns = dnsServers.mapNotNull { it as? JsonObject }
+            .firstOrNull { it.string("type") in setOf("udp", "tcp", null) }
+            ?.string("server")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: AdultBlock.CLOUDFLARE_DNS_IPS.first()
+        val dnsRules = (dns?.get("rules") as? JsonArray).orEmpty()
+            .filterNot { rule ->
+                val o = rule as? JsonObject ?: return@filterNot false
+                (o.string("server") ?: "").startsWith(LANE_DNS_PREFIX)
+            }
+        val mergedDns = JsonObject(buildMap<String, JsonElement> {
+            dns?.let { putAll(it) }
+            put("servers", JsonArray(dnsServers + lanes.map { lane ->
+                buildJsonObject {
+                    put("type", "udp")
+                    put("tag", laneDnsTag(lane.profileId))
+                    put("server", plainDns)
+                    put("detour", lane.outboundTag)
+                }
+            }))
+            put("rules", JsonArray(dnsRules + lanes.map { lane ->
+                buildJsonObject {
+                    putJsonArray("package_name") { lane.packages.forEach { add(it) } }
+                    put("action", "route")
+                    put("server", laneDnsTag(lane.profileId))
+                }
+            }))
+            if (serverlessLane) put("strategy", JsonPrimitive("ipv4_only"))
+        })
         val merged = JsonObject(buildMap<String, JsonElement> {
             putAll(root)
+            put("dns", mergedDns)
             put(
                 "outbounds",
                 JsonArray(outbounds + lanes.map { socksOutbound(it.outboundTag, it.xrayPort, auth) }),

@@ -36,6 +36,14 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import org.json.JSONArray
 import org.json.JSONObject
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import javax.net.SocketFactory
+import javax.net.ssl.TrustManagerFactory
 
 /**
  * Google Apps Script relay data plane (Zyrln / MasterHttpRelay),
@@ -92,6 +100,9 @@ class AppsScriptController(
     /** Set after the first tunnel-open failure in auto mode. */
     @Volatile private var tunnelUnavailable: String? = null
     private val sniCursor = AtomicInteger(0)
+    /** Upstream mhrv-rs: h2 first, sticky-disable on a 421
+     *  :authority/SNI fronting refusal, then h1. Reset per start. */
+    @Volatile private var h2Disabled = false
 
     private fun logRank(level: String) = when (level) {
         "debug" -> 0; "info" -> 1; "warn" -> 2; else -> 3
@@ -137,6 +148,7 @@ class AppsScriptController(
         this.profile = clean
         this.socksPort = socksPort
         tunnelUnavailable = null
+        h2Disabled = false
         val socks = bind(socksPort) ?: return false
         val http = bind(httpPort)
         if (http == null) {
@@ -978,7 +990,7 @@ class AppsScriptController(
         if (status < 200 || status >= 400) {
             val text = body.decodeToString()
             val hint = if (text.trimStart().startsWith("<")) {
-                " html-not-json hint=deployment access is not public or quota/login page:" +
+                " html-not-json hint=fronting refusal or deployment access/quota/login page:" +
                     " redeploy Apps Script with access=Anyone, Execute as=Me, new version," +
                     " then update Deployment ID/URL and key. " + MHR_403_GUIDANCE_FA
             } else ""
@@ -1066,18 +1078,21 @@ class AppsScriptController(
     /**
      * One fronted HTTPS request; returns status, headers, body.
      *
-     * Retry is NESTED, upstream-style: every SNI candidate (front
-     * domain first, then the rotation pool) is tried on the first
-     * pinned IP (216.239.38.120) before moving to the next IP,
+     * MHR tries HTTP/2 first per candidate (upstream), h1 as
+     * fallback. Retry round-robins SNI candidates (front domain
+     * first, then the rotation pool) across the pinned IPs,
      * whenever an attempt answers >= 400, an HTML page with no
      * extractable JSON object, or a non-JSON body. A 200 whose
      * JSON object is HTML-wrapped is extracted BEFORE the html
      * retry check, so it counts as the JSON reply it is.
      * Redirects are returned untouched for [roundTrip] to follow
      * (the googleusercontent GET goes through this same loop).
-     * Every attempt is logged with its sni/ip/status; exhaustion
+     * Every attempt is logged with its proto/sni/ip/status; exhaustion
      * throws with the last exact HTTP status when there was one.
      */
+    /** Attempt failure that must not fall back h2 -> h1. */
+    private class FrontedAttemptException(message: String) : IOException(message)
+
     private fun frontedRequest(
         method: String,
         pathAndQuery: String,
@@ -1089,16 +1104,12 @@ class AppsScriptController(
         val isMhr = clean.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY
         val snis = sniCandidates(clean)
         // Upstream MHR dials a pinned Google IP with SNI=front,
-        // Host=script.google.com: 216.239.38.120 FIRST (then the
-        // profile google_ip if it differs, then the other pinned
-        // edges). Resolving www.google.com locally can land on an
-        // edge that answers the Host/SNI split with a Google login
-        // HTML page (A54 log: relay ping returned fa HTML, script
-        // never hit), so resolved addresses only trail the pinned
-        // set — and MHR never leaves the pinned set at all.
-        // v23: .36/.34/.32 edges time out on A54 (log attempts
-        // 15-22/56) and 14 SNI x 4 IP = 56 attempts kept running
-        // after stop/switch. Only the proven edge + profile IP.
+        // Host/:authority=script.google.com: 216.239.38.120 FIRST
+        // (then the profile google_ip if it differs). Resolving
+        // www.google.com locally can land on an edge that answers
+        // the Host/SNI split with a Google login HTML page, so
+        // resolved addresses only trail the pinned set — and MHR
+        // never leaves the pinned set at all.
         val pinned = listOf("216.239.38.120", clean.googleIp)
             .distinct().map { InetAddress.getByName(it) }
         val resolved = if (isMhr) emptyList() else runCatching {
@@ -1106,10 +1117,20 @@ class AppsScriptController(
         }.getOrDefault(emptyList())
         val addresses = (pinned + resolved).distinctBy { it.hostAddress }
         if (addresses.isEmpty()) throw IOException("cannot resolve front domain ${clean.frontDomain}")
-        // Nested plan: all SNI on pinned 216.239.38.120 first,
-        // then all SNI on the next IP, and so on.
-        val attemptPlan = addresses.flatMap { address -> snis.map { front -> front to address } }.take(8)
-        mhr("debug", "stage=fronted snis=${snis.size} ips=${addresses.map { it.hostAddress }} attempts=${attemptPlan.size} google_ip=${clean.googleIp} verifyTls=${clean.verifyUpstreamTls}")
+        // Round-robin SNI x IP, capped at 8 attempts total. The old
+        // addresses.flatMap{snIs}.take(8) never reached the second
+        // IP at all when the SNI pool had >= 8 entries.
+        val attemptPlan = buildList {
+            var i = 0
+            while (size < 8 && i < snis.size) {
+                for (address in addresses) {
+                    if (size >= 8) break
+                    add(snis[i] to address)
+                }
+                i++
+            }
+        }
+        mhr("debug", "stage=fronted snis=${snis.size} ips=${addresses.map { it.hostAddress }} attempts=${attemptPlan.size} google_ip=${clean.googleIp} verifyTls=${clean.verifyUpstreamTls} proto=${if (isMhr && !h2Disabled) "h2-first" else "http/1.1"}")
         val gen = generation.get()
         var html403 = 0
         var lastError: Exception? = null
@@ -1124,87 +1145,42 @@ class AppsScriptController(
                 break
             }
             val (front, address) = plan
-            var raw: Socket? = null
             try {
-                raw = if (clean.upstreamSocks5.isNotBlank()) {
-                    dialUpstream(address.hostAddress, 443)
-                } else {
-                    Socket().apply {
-                        tcpNoDelay = true
-                        if (!protectSocket(this)) throw IOException("VpnService.protect failed")
-                        connect(
-                            InetSocketAddress(address, 443),
-                            minOf(CONNECT_TIMEOUT_MS, remainingMs),
-                        )
+                // Upstream mhrv-rs multiplexes over HTTP/2 when the
+                // edge agrees via ALPN (force_http1 defaults false)
+                // and only falls back to HTTP/1.1 keep-alive. v23
+                // forced ALPN http/1.1 only: every SNI on
+                // 216.239.38.120 answered the h1 Host/SNI split
+                // with the identical 403 HTML page (17399 bytes,
+                // A54 log 13:18) and the script was never hit.
+                // So MHR tries h2 first per candidate; a 421 or a
+                // transport failure falls back to the exact h1
+                // attempt below for the same candidate.
+                var proto = "http/1.1"
+                var result: Triple<Int, List<Pair<String, String>>, ByteArray>? = null
+                if (isMhr && !h2Disabled && clean.upstreamSocks5.isBlank()) {
+                    val h2 = frontedH2Attempt(
+                        clean, front, address, method, pathAndQuery,
+                        hostHeader, body, remainingMs, gen,
+                    )
+                    if (h2 != null) {
+                        proto = h2.first
+                        result = h2.second
                     }
                 }
-                val factory = if (clean.verifyUpstreamTls) {
-                    SSLSocketFactory.getDefault() as SSLSocketFactory
-                } else {
-                    val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
-                        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-                        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-                        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                    })
-                    SSLContext.getInstance("TLS").apply { init(null, trustAll, null) }.socketFactory
+                if (result == null) {
+                    result = frontedHttp1Attempt(
+                        clean, isMhr, front, address, method,
+                        pathAndQuery, hostHeader, body, remainingMs,
+                    )
                 }
-                val tls = factory.createSocket(raw, front, 443, true) as SSLSocket
-                tls.useClientMode = true
-                tls.sslParameters = tls.sslParameters.apply {
-                    endpointIdentificationAlgorithm = if (clean.verifyUpstreamTls) "HTTPS" else null
-                    serverNames = listOf(SNIHostName(front))
-                    if (android.os.Build.VERSION.SDK_INT >= 29) {
-                        applicationProtocols = arrayOf("http/1.1")
-                    }
-                }
-                tls.soTimeout = remainingMs
-                tls.startHandshake()
-                val head = StringBuilder()
-                // Exact upstream mhrv-rs h1 head:
-                // POST path / Host / Content-Type /
-                // Content-Length / Accept-Encoding / Connection.
-                // No Accept, no User-Agent, no ?hl=en.
-                head.append("$method $pathAndQuery HTTP/1.1\r\n")
-                head.append("Host: $hostHeader\r\n")
-                if (!isMhr) {
-                    head.append("User-Agent: ZedSecure\r\n")
-                    head.append("Accept: application/json\r\n")
-                }
-                if (body != null) {
-                    head.append("Content-Type: application/json\r\n")
-                    head.append("Content-Length: ${body.size}\r\n")
-                }
-                head.append("Accept-Encoding: gzip\r\n")
-                head.append(
-                    if (isMhr) "Connection: keep-alive\r\n\r\n"
-                    else "Connection: close\r\n\r\n",
-                )
-                tls.outputStream.write(head.toString().encodeToByteArray())
-                if (body != null) tls.outputStream.write(body)
-                tls.outputStream.flush()
-                val input = BufferedInputStream(tls.inputStream)
-                val responseHead = readHttpHead(input)
-                    ?: throw IOException("relay closed without a response")
-                val status = responseHead.firstLine.split(' ').getOrNull(1)?.toIntOrNull()
-                    ?: throw IOException("bad relay status line: ${responseHead.firstLine}")
-                var responseBody = readHttpBody(input, responseHead, cap = MAX_RELAY_BODY)
-                    ?: throw IOException("relay response body truncated")
-                if (responseBody.isEmpty() && responseHead.header("content-length") == null &&
-                    responseHead.header("transfer-encoding") == null && status !in REDIRECT_STATUSES &&
-                    responseHead.header("connection")?.contains("keep-alive", true) != true
-                ) {
-                    // Connection: close with no length: body runs to
-                    // EOF. A keep-alive reply (MHR) always carries a
-                    // length/chunking; waiting for EOF there would
-                    // hang until the socket timeout.
-                    responseBody = input.readBytes().take(MAX_RELAY_BODY).toByteArray()
-                }
-                if (responseHead.header("content-encoding")?.contains("gzip", true) == true &&
+                var (status, headers, responseBody) = result
+                if (headers.firstOrNull { it.first.equals("content-encoding", true) }
+                        ?.second?.contains("gzip", true) == true &&
                     responseBody.isNotEmpty()
                 ) {
                     responseBody = GZIPInputStream(responseBody.inputStream()).use { it.readBytes() }
                 }
-                runCatching { tls.close() }
                 // Extract the JSON object from an HTML-wrapped 200
                 // BEFORE the html retry check: that reply IS the
                 // script's JSON, just wrapped by Google.
@@ -1220,31 +1196,37 @@ class AppsScriptController(
                     (status < 200 || status >= 400 || html || !json)
                 mhr(
                     if (retryable) "warn" else "info",
-                    "stage=fronted attempt=${attempt + 1}/${attemptPlan.size} sni=$front " +
+                    "stage=fronted attempt=${attempt + 1}/${attemptPlan.size} proto=$proto sni=$front " +
                         "ip=${address.hostAddress} status=$status bytes=${responseBody.size} " +
                         "html=$html json=$json" + if (retryable) " retry=next-sni-then-ip" else "",
                 )
-                if (!retryable) return Triple(status, responseHead.headers, responseBody)
+                if (!retryable) return Triple(status, headers, responseBody)
                 if (status == 403 && html && ++html403 >= 2) {
+                    // Identical HTML 403 on 2+ SNIs: more SNIs will
+                    // not change it. This throw used to sit inside
+                    // the attempt try and was swallowed by its own
+                    // catch (log: "fail-fast after 2..7" while all 8
+                    // attempts x 3 concurrent calls kept burning).
                     throw RelayHttpException(403,
-                        "fronted relay deployment 403 (fail-fast after $html403 identical HTML replies): " +
-                        "redeploy Apps Script access=Anyone Execute as=Me new version. " + MHR_403_GUIDANCE_FA)
+                        "fronted relay 403 HTML on $html403 SNIs (proto=$proto): " +
+                        "fronting refusal or deployment access/quota. " + MHR_403_GUIDANCE_FA)
                 }
                 lastBadStatus = status
-                lastBad = "HTTP $status sni=$front ip=${address.hostAddress} html=$html json=$json" +
+                lastBad = "HTTP $status proto=$proto sni=$front ip=${address.hostAddress} html=$html json=$json" +
                     if (html) {
-                        " hint=deployment access is not public or quota/login page:" +
-                            " redeploy Apps Script with access=Anyone, Execute as=Me, new version," +
-                            " then update Deployment ID/URL and key. " + MHR_403_GUIDANCE_FA
+                        " hint=fronting refusal or deployment access/quota/login page. " +
+                            MHR_403_GUIDANCE_FA
                     } else ""
+            } catch (e: RelayHttpException) {
+                throw e
             } catch (e: Exception) {
+                if (gen != generation.get()) throw IOException("relay stopped")
                 lastError = e
                 mhr(
                     "warn",
                     "stage=fronted attempt=${attempt + 1}/${attemptPlan.size} sni=$front " +
                         "ip=${address.hostAddress} FAILED reason=${e.message} retry=next-sni-then-ip",
                 )
-                runCatching { raw?.close() }
             }
         }
         val failure = "fronted relay request failed: " +
@@ -1252,6 +1234,236 @@ class AppsScriptController(
         // Keep the exact HTTP status (e.g. 403) for the in-app test.
         lastBadStatus?.let { throw RelayHttpException(it, failure) }
         throw IOException(failure)
+    }
+
+    /**
+     * One HTTP/2-first fronted attempt via OkHttp (already an app
+     * dependency), mirroring upstream mhrv-rs domain_fronter:
+     * TCP to the pinned Google IP, TLS SNI = [front] (the URL host,
+     * so OkHttp's Android platform sets SNI + cert check on the
+     * front), ALPN [h2, http/1.1], and a network interceptor
+     * rewrites Host to [hostHeader] — which OkHttp turns into the
+     * h2 :authority (its documented domain-fronting route).
+     * Headers stay upstream-exact: content-type + accept-encoding
+     * gzip, no User-Agent (removed in the interceptor, after
+     * OkHttp's bridge added it), no Accept, no query added.
+     * Returns (negotiated protocol, response), or null to fall
+     * back to the h1 attempt for this candidate: 421 (sticky-
+     * disables h2, upstream-style) or a transport failure.
+     * A real HTTP response over negotiated http/1.1 is returned
+     * as-is, never replayed manually.
+     */
+    private fun frontedH2Attempt(
+        clean: AppsScriptProfile,
+        front: String,
+        address: InetAddress,
+        method: String,
+        pathAndQuery: String,
+        hostHeader: String,
+        body: ByteArray?,
+        timeoutMs: Int,
+        gen: Int,
+    ): Pair<String, Triple<Int, List<Pair<String, String>>, ByteArray>>? {
+        val trustManager: X509TrustManager
+        val sslFactory: SSLSocketFactory
+        if (clean.verifyUpstreamTls) {
+            val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+            tmf.init(null as java.security.KeyStore?)
+            trustManager = tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+            sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
+        } else {
+            trustManager = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+            sslFactory = SSLContext.getInstance("TLS")
+                .apply { init(null, arrayOf<TrustManager>(trustManager), null) }.socketFactory
+        }
+        val protectedFactory = object : SocketFactory() {
+            override fun createSocket(): Socket = Socket().apply {
+                tcpNoDelay = true
+                if (!protectSocket(this)) throw IOException("VpnService.protect failed")
+            }
+            override fun createSocket(host: String, port: Int): Socket =
+                createSocket().apply { connect(InetSocketAddress(host, port)) }
+            override fun createSocket(
+                host: String, port: Int, localHost: InetAddress, localPort: Int,
+            ): Socket = createSocket().apply {
+                bind(InetSocketAddress(localHost, localPort))
+                connect(InetSocketAddress(host, port))
+            }
+            override fun createSocket(address: InetAddress, port: Int): Socket =
+                createSocket().apply { connect(InetSocketAddress(address, port)) }
+            override fun createSocket(
+                address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int,
+            ): Socket = createSocket().apply {
+                bind(InetSocketAddress(localAddress, localPort))
+                connect(InetSocketAddress(address, port))
+            }
+        }
+        val client = OkHttpClient.Builder()
+            .dns(Dns { listOf(address) })
+            .socketFactory(protectedFactory)
+            .sslSocketFactory(sslFactory, trustManager)
+            .apply {
+                if (!clean.verifyUpstreamTls) hostnameVerifier { _, _ -> true }
+            }
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(minOf(CONNECT_TIMEOUT_MS, timeoutMs).toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .writeTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .addNetworkInterceptor { chain ->
+                chain.proceed(
+                    chain.request().newBuilder()
+                        .header("Host", hostHeader)
+                        .removeHeader("User-Agent")
+                        .build(),
+                )
+            }
+            .build()
+        val path = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"
+        val request = Request.Builder()
+            .url("https://$front$path")
+            .header("Accept-Encoding", "gzip")
+            .method(
+                method,
+                body?.toRequestBody("application/json".toMediaType()),
+            )
+            .build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                val proto = response.protocol.toString()
+                if (response.code == 421) {
+                    // Edge refused the :authority/SNI split before
+                    // Apps Script: sticky-disable h2 (upstream),
+                    // replay this candidate over h1.
+                    h2Disabled = true
+                    mhr("warn", "stage=fronted-h2 sni=$front ip=${address.hostAddress} status=421 fallback=http1 h2=disabled")
+                    return null
+                }
+                val bytes = response.body.byteStream().use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        if (out.size() > MAX_RELAY_BODY) {
+                            throw FrontedAttemptException("relay response body too large")
+                        }
+                    }
+                    out.toByteArray()
+                }
+                proto to Triple(
+                    response.code,
+                    response.headers.map { it.first to it.second },
+                    bytes,
+                )
+            }
+        } catch (e: FrontedAttemptException) {
+            throw e
+        } catch (e: IOException) {
+            if (gen != generation.get()) throw IOException("relay stopped")
+            mhr("warn", "stage=fronted-h2 sni=$front ip=${address.hostAddress} FAILED reason=${e.message} fallback=http1")
+            null
+        } finally {
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    /** Exact upstream h1 attempt: ALPN http/1.1 only, head is
+     *  POST path / Host / Content-Type / Content-Length /
+     *  Accept-Encoding / Connection. No Accept, no User-Agent. */
+    private fun frontedHttp1Attempt(
+        clean: AppsScriptProfile,
+        isMhr: Boolean,
+        front: String,
+        address: InetAddress,
+        method: String,
+        pathAndQuery: String,
+        hostHeader: String,
+        body: ByteArray?,
+        timeoutMs: Int,
+    ): Triple<Int, List<Pair<String, String>>, ByteArray> {
+        var raw: Socket? = null
+        try {
+            raw = if (clean.upstreamSocks5.isNotBlank()) {
+                dialUpstream(address.hostAddress, 443)
+            } else {
+                Socket().apply {
+                    tcpNoDelay = true
+                    if (!protectSocket(this)) throw IOException("VpnService.protect failed")
+                    connect(
+                        InetSocketAddress(address, 443),
+                        minOf(CONNECT_TIMEOUT_MS, timeoutMs),
+                    )
+                }
+            }
+            val factory = if (clean.verifyUpstreamTls) {
+                SSLSocketFactory.getDefault() as SSLSocketFactory
+            } else {
+                val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                })
+                SSLContext.getInstance("TLS").apply { init(null, trustAll, null) }.socketFactory
+            }
+            val tls = factory.createSocket(raw, front, 443, true) as SSLSocket
+            tls.useClientMode = true
+            tls.sslParameters = tls.sslParameters.apply {
+                endpointIdentificationAlgorithm = if (clean.verifyUpstreamTls) "HTTPS" else null
+                serverNames = listOf(SNIHostName(front))
+                if (android.os.Build.VERSION.SDK_INT >= 29) {
+                    applicationProtocols = arrayOf("http/1.1")
+                }
+            }
+            tls.soTimeout = timeoutMs
+            tls.startHandshake()
+            val head = StringBuilder()
+            head.append("$method $pathAndQuery HTTP/1.1\r\n")
+            head.append("Host: $hostHeader\r\n")
+            if (!isMhr) {
+                head.append("User-Agent: ZedSecure\r\n")
+                head.append("Accept: application/json\r\n")
+            }
+            if (body != null) {
+                head.append("Content-Type: application/json\r\n")
+                head.append("Content-Length: ${body.size}\r\n")
+            }
+            head.append("Accept-Encoding: gzip\r\n")
+            head.append(
+                if (isMhr) "Connection: keep-alive\r\n\r\n"
+                else "Connection: close\r\n\r\n",
+            )
+            tls.outputStream.write(head.toString().encodeToByteArray())
+            if (body != null) tls.outputStream.write(body)
+            tls.outputStream.flush()
+            val input = BufferedInputStream(tls.inputStream)
+            val responseHead = readHttpHead(input)
+                ?: throw IOException("relay closed without a response")
+            val status = responseHead.firstLine.split(' ').getOrNull(1)?.toIntOrNull()
+                ?: throw IOException("bad relay status line: ${responseHead.firstLine}")
+            var responseBody = readHttpBody(input, responseHead, cap = MAX_RELAY_BODY)
+                ?: throw IOException("relay response body truncated")
+            if (responseBody.isEmpty() && responseHead.header("content-length") == null &&
+                responseHead.header("transfer-encoding") == null && status !in REDIRECT_STATUSES &&
+                responseHead.header("connection")?.contains("keep-alive", true) != true
+            ) {
+                responseBody = input.readBytes().take(MAX_RELAY_BODY).toByteArray()
+            }
+            runCatching { tls.close() }
+            return Triple(status, responseHead.headers, responseBody)
+        } catch (e: Exception) {
+            runCatching { raw?.close() }
+            throw e
+        }
     }
 
     // -- HTTP parsing helpers ------------------------------------------------

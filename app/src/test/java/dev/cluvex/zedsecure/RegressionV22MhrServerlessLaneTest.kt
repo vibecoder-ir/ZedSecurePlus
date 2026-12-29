@@ -223,9 +223,12 @@ class RegressionV22MhrServerlessLaneTest {
                 outbound["server_port"]!!.jsonPrimitive.content.toInt(),
             )
         }
-        // Adult reject still ahead of the lane rules.
+        // Adult reject still ahead of the lane outbound rules
+        // (the blocked-app guard is also package_name, at index 0).
         val adult = rules.indexOfFirst { it.containsKey("domain_keyword") }
-        val laneRule = rules.indexOfFirst { it.containsKey("package_name") }
+        val laneRule = rules.indexOfFirst {
+            (it["outbound"]?.jsonPrimitive?.contentOrNull ?: "").startsWith("app-")
+        }
         assertTrue(adult in 0 until laneRule)
     }
 

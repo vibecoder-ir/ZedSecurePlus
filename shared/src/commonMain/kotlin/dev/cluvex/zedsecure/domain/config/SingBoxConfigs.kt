@@ -386,15 +386,36 @@ object SingBoxConfigs {
                     ),
                 )
             }
-            if (ipv6Rejected) {
+            // Per-lane DNS (PerAppFront): package_name rules to
+            // plain servers detouring through each lane outbound.
+            // They must survive this forcing or lane apps resolve
+            // through the default lane again (v23 log). Only with
+            // hijack off (front / Serverless lane); a hijacked
+            // sing-box main keeps the single Cloudflare resolver.
+            val laneDnsRules = if (hijackDns) emptyList() else
+                (dns?.get("rules") as? JsonArray).orEmpty()
+                    .filter { rule ->
+                        val o = rule as? JsonObject ?: return@filter false
+                        (o.string("server") ?: "")
+                            .startsWith(PerAppFront.LANE_DNS_PREFIX)
+                    }
+            val laneDnsServers = if (hijackDns) emptyList() else
+                oldServers.filter {
+                    (it.string("tag") ?: "").startsWith(PerAppFront.LANE_DNS_PREFIX) &&
+                        it.string("type") in setOf("udp", "tcp", null)
+                }
+            if (ipv6Rejected || laneDnsRules.isNotEmpty()) {
                 put("rules", buildJsonArray {
-                    add(buildJsonObject {
+                    if (ipv6Rejected) add(buildJsonObject {
                         putJsonArray("query_type") { add("AAAA"); add("HTTPS"); add("SVCB") }
                         put("action", "predefined")
                         put("rcode", "NOERROR")
                     })
+                    laneDnsRules.forEach { add(it) }
                 })
-                if (dns?.get("strategy") == null) put("strategy", JsonPrimitive("ipv4_only"))
+                if (ipv6Rejected && dns?.get("strategy") == null) {
+                    put("strategy", JsonPrimitive("ipv4_only"))
+                }
             } else {
                 remove("rules")
             }
@@ -409,7 +430,11 @@ object SingBoxConfigs {
             // config never chose and it died with lanes present.
             // DoH/DoT servers are still dropped, never kept.
             val ownPlainDns = if (hijackDns) emptyList() else oldServers
-                .filter { it.string("type") in setOf("udp", "tcp", null) }
+                .filter {
+                    it.string("type") in setOf("udp", "tcp", null) &&
+                        !(it.string("tag") ?: "")
+                            .startsWith(PerAppFront.LANE_DNS_PREFIX)
+                }
                 .mapNotNull { it.string("server")?.trim()?.takeIf { s -> s.isNotEmpty() } }
                 .filter { server ->
                     server.all { it.isDigit() || it == '.' || it == ':' ||
@@ -419,7 +444,8 @@ object SingBoxConfigs {
                 "servers",
                 JsonArray(
                     (if (hijackDns) cloudflareDnsServers(detour)
-                    else plainDnsServers(detour, ownPlainDns)) + fakeIpServers,
+                    else plainDnsServers(detour, ownPlainDns) + laneDnsServers) +
+                        fakeIpServers,
                 ),
             )
             put("final", JsonPrimitive(AdultBlock.SINGBOX_DNS_TAG))
