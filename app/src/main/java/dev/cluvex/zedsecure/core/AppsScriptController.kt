@@ -1604,8 +1604,8 @@ private class FrontSniSocketFactory(
     private val delegate: SSLSocketFactory,
     private val front: String,
 ) : SSLSocketFactory() {
-    override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
-    override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+    override fun getDefaultCipherSuites(): Array<String> = delegate.getDefaultCipherSuites()
+    override fun getSupportedCipherSuites(): Array<String> = delegate.getSupportedCipherSuites()
     override fun createSocket(): Socket = wrap(delegate.createSocket())
     override fun createSocket(host: String, port: Int): Socket = wrap(delegate.createSocket(host, port))
     override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
@@ -1626,84 +1626,84 @@ private class FrontSniSocket(
 ) : SSLSocket() {
     private fun forceFrontSni() {
         runCatching {
-            d.sslParameters = d.sslParameters.apply {
+            d.setSSLParameters(d.getSSLParameters().apply {
                 serverNames = listOf(SNIHostName(front))
                 endpointIdentificationAlgorithm = null
-            }
+            })
         }
     }
     override fun startHandshake() { forceFrontSni(); d.startHandshake() }
     override fun setSSLParameters(params: javax.net.ssl.SSLParameters?) {
-        d.sslParameters = params?.apply {
+        d.setSSLParameters(params?.apply {
             serverNames = listOf(SNIHostName(front))
             endpointIdentificationAlgorithm = null
-        }
+        })
     }
-    override fun getSSLParameters(): javax.net.ssl.SSLParameters = d.sslParameters
-    override fun getSupportedCipherSuites(): Array<String> = d.supportedCipherSuites
-    override fun getEnabledCipherSuites(): Array<String> = d.enabledCipherSuites
-    override fun setEnabledCipherSuites(suites: Array<String>?) { d.enabledCipherSuites = suites }
-    override fun getSupportedProtocols(): Array<String> = d.supportedProtocols
-    override fun getEnabledProtocols(): Array<String> = d.enabledProtocols
-    override fun setEnabledProtocols(protocols: Array<String>?) { d.enabledProtocols = protocols }
-    override fun getSession(): javax.net.ssl.SSLSession = d.session
+    override fun getSSLParameters(): javax.net.ssl.SSLParameters = d.getSSLParameters()
+    override fun getSupportedCipherSuites(): Array<String> = d.getSupportedCipherSuites()
+    override fun getEnabledCipherSuites(): Array<String> = d.getEnabledCipherSuites()
+    override fun setEnabledCipherSuites(suites: Array<String>?) { d.setEnabledCipherSuites(suites) }
+    override fun getSupportedProtocols(): Array<String> = d.getSupportedProtocols()
+    override fun getEnabledProtocols(): Array<String> = d.getEnabledProtocols()
+    override fun setEnabledProtocols(protocols: Array<String>?) { d.setEnabledProtocols(protocols) }
+    override fun getSession(): javax.net.ssl.SSLSession = d.getSession()
     override fun addHandshakeCompletedListener(listener: javax.net.ssl.HandshakeCompletedListener?) =
         d.addHandshakeCompletedListener(listener)
     override fun removeHandshakeCompletedListener(listener: javax.net.ssl.HandshakeCompletedListener?) =
         d.removeHandshakeCompletedListener(listener)
-    override fun setUseClientMode(mode: Boolean) { d.useClientMode = mode }
-    override fun getUseClientMode(): Boolean = d.useClientMode
-    override fun setNeedClientAuth(need: Boolean) { d.needClientAuth = need }
-    override fun getNeedClientAuth(): Boolean = d.needClientAuth
-    override fun setWantClientAuth(want: Boolean) { d.wantClientAuth = want }
-    override fun getWantClientAuth(): Boolean = d.wantClientAuth
-    override fun setEnableSessionCreation(flag: Boolean) { d.enableSessionCreation = flag }
-    override fun getEnableSessionCreation(): Boolean = d.enableSessionCreation
+    override fun setUseClientMode(mode: Boolean) { d.setUseClientMode(mode) }
+    override fun getUseClientMode(): Boolean = d.getUseClientMode()
+    override fun setNeedClientAuth(need: Boolean) { d.setNeedClientAuth(need) }
+    override fun getNeedClientAuth(): Boolean = d.getNeedClientAuth()
+    override fun setWantClientAuth(want: Boolean) { d.setWantClientAuth(want) }
+    override fun getWantClientAuth(): Boolean = d.getWantClientAuth()
+    override fun setEnableSessionCreation(flag: Boolean) { d.setEnableSessionCreation(flag) }
+    override fun getEnableSessionCreation(): Boolean = d.getEnableSessionCreation()
     override fun getApplicationProtocol(): String? =
-        if (android.os.Build.VERSION.SDK_INT >= 29) d.applicationProtocol else null
+        if (android.os.Build.VERSION.SDK_INT >= 29) d.getApplicationProtocol() else null
     override fun getHandshakeSession(): javax.net.ssl.SSLSession? =
-        if (android.os.Build.VERSION.SDK_INT >= 24) d.handshakeSession else null
+        if (android.os.Build.VERSION.SDK_INT >= 24) d.getHandshakeSession() else null
     // Socket delegation
     override fun connect(endpoint: java.net.SocketAddress?) = d.connect(endpoint)
     override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) = d.connect(endpoint, timeout)
     override fun bind(bindpoint: java.net.SocketAddress?) = d.bind(bindpoint)
-    override fun getInetAddress(): InetAddress? = d.inetAddress
-    override fun getLocalAddress(): InetAddress? = d.localAddress
-    override fun getPort(): Int = d.port
-    override fun getLocalPort(): Int = d.localPort
-    override fun getRemoteSocketAddress(): java.net.SocketAddress? = d.remoteSocketAddress
-    override fun getLocalSocketAddress(): java.net.SocketAddress? = d.localSocketAddress
-    override fun getChannel(): java.nio.channels.SocketChannel? = d.channel
-    override fun getInputStream(): InputStream = d.inputStream
-    override fun getOutputStream(): OutputStream = d.outputStream
-    override fun setTcpNoDelay(on: Boolean) { d.tcpNoDelay = on }
-    override fun getTcpNoDelay(): Boolean = d.tcpNoDelay
+    override fun getInetAddress(): InetAddress? = d.getInetAddress()
+    override fun getLocalAddress(): InetAddress? = d.getLocalAddress()
+    override fun getPort(): Int = d.getPort()
+    override fun getLocalPort(): Int = d.getLocalPort()
+    override fun getRemoteSocketAddress(): java.net.SocketAddress? = d.getRemoteSocketAddress()
+    override fun getLocalSocketAddress(): java.net.SocketAddress? = d.getLocalSocketAddress()
+    override fun getChannel(): java.nio.channels.SocketChannel? = d.getChannel()
+    override fun getInputStream(): InputStream = d.getInputStream()
+    override fun getOutputStream(): OutputStream = d.getOutputStream()
+    override fun setTcpNoDelay(on: Boolean) { d.setTcpNoDelay(on) }
+    override fun getTcpNoDelay(): Boolean = d.getTcpNoDelay()
     override fun setSoLinger(on: Boolean, linger: Int) = d.setSoLinger(on, linger)
-    override fun getSoLinger(): Int = d.soLinger
+    override fun getSoLinger(): Int = d.getSoLinger()
     override fun sendUrgentData(data: Int) = d.sendUrgentData(data)
-    override fun setOOBInline(on: Boolean) { d.oOBInline = on }
-    override fun getOOBInline(): Boolean = d.oOBInline
-    override fun setSoTimeout(timeout: Int) { d.soTimeout = timeout }
-    override fun getSoTimeout(): Int = d.soTimeout
-    override fun setSendBufferSize(size: Int) { d.sendBufferSize = size }
-    override fun getSendBufferSize(): Int = d.sendBufferSize
-    override fun setReceiveBufferSize(size: Int) { d.receiveBufferSize = size }
-    override fun getReceiveBufferSize(): Int = d.receiveBufferSize
-    override fun setKeepAlive(on: Boolean) { d.keepAlive = on }
-    override fun getKeepAlive(): Boolean = d.keepAlive
-    override fun setTrafficClass(tc: Int) { d.trafficClass = tc }
-    override fun getTrafficClass(): Int = d.trafficClass
-    override fun setReuseAddress(on: Boolean) { d.reuseAddress = on }
-    override fun getReuseAddress(): Boolean = d.reuseAddress
+    override fun setOOBInline(on: Boolean) { d.setOOBInline(on) }
+    override fun getOOBInline(): Boolean = d.getOOBInline()
+    override fun setSoTimeout(timeout: Int) { d.setSoTimeout(timeout) }
+    override fun getSoTimeout(): Int = d.getSoTimeout()
+    override fun setSendBufferSize(size: Int) { d.setSendBufferSize(size) }
+    override fun getSendBufferSize(): Int = d.getSendBufferSize()
+    override fun setReceiveBufferSize(size: Int) { d.setReceiveBufferSize(size) }
+    override fun getReceiveBufferSize(): Int = d.getReceiveBufferSize()
+    override fun setKeepAlive(on: Boolean) { d.setKeepAlive(on) }
+    override fun getKeepAlive(): Boolean = d.getKeepAlive()
+    override fun setTrafficClass(tc: Int) { d.setTrafficClass(tc) }
+    override fun getTrafficClass(): Int = d.getTrafficClass()
+    override fun setReuseAddress(on: Boolean) { d.setReuseAddress(on) }
+    override fun getReuseAddress(): Boolean = d.getReuseAddress()
     override fun close() = d.close()
     override fun shutdownInput() = d.shutdownInput()
     override fun shutdownOutput() = d.shutdownOutput()
     override fun toString(): String = d.toString()
-    override fun isConnected(): Boolean = d.isConnected
-    override fun isBound(): Boolean = d.isBound
-    override fun isClosed(): Boolean = d.isClosed
-    override fun isInputShutdown(): Boolean = d.isInputShutdown
-    override fun isOutputShutdown(): Boolean = d.isOutputShutdown
+    override fun isConnected(): Boolean = d.isConnected()
+    override fun isBound(): Boolean = d.isBound()
+    override fun isClosed(): Boolean = d.isClosed()
+    override fun isInputShutdown(): Boolean = d.isInputShutdown()
+    override fun isOutputShutdown(): Boolean = d.isOutputShutdown()
     override fun setPerformancePreferences(connectionTime: Int, latency: Int, bandwidth: Int) =
         d.setPerformancePreferences(connectionTime, latency, bandwidth)
 }
