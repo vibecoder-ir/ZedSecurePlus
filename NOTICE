@@ -455,3 +455,22 @@ Network.bindSocket), and a weighted per-connection SOCKS5
 balancer — was studied and reimplemented in pure Kotlin in
 NetMergeController/NetMergeConfig (no Go/gVisor core). See
 docs/net-merge.md.
+
+PattNG / v2rayNG / Serverless-for-Iran / MITM-DomainFronting
+-------------------------------------------------------------
+Sources: https://github.com/patterniha/PattNG (patterniha, GPL-3.0, a v2rayNG
+fork; v2rayNG by 2dust, GPL-3.0), https://github.com/patterniha/Serverless-for-Iran
+(GPL-3.0), patterniha/MITM-DomainFronting. Settings behaviour, link formats,
+Serverless and MITM/MHR flows in this fork follow PattNG. See NOTICE.md.
+
+mhrv-rs / MasterHttpRelayVPN
+----------------------------
+Sources: https://github.com/therealaleph/MasterHttpRelayVPN-RUST (therealaleph,
+MIT) and MasterHttpRelayVPN by masterking32 (MIT, original idea and Python
+implementation). The MHR settings and Apps Script relay behaviour follow them.
+No mhrv-rs binary is shipped; the flow is reimplemented here. See NOTICE.md.
+
+ZedSecurePlus fork
+------------------
+Source: https://github.com/mostafajr445-stack/ZedSecurePlus (mosi), fork of
+ZedSecure by CluvexStudio (AGPL-3.0). See NOTICE.md for the full credits list.

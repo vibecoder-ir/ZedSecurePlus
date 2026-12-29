@@ -21,7 +21,7 @@ import org.junit.Test
 /**
  * v22: MHR upstream fixes + Serverless per-app lane DNS/registration.
  *
- * A) MHR: exec ?hl=en, ping = real example.com fetch judged on
+ * A) MHR: exec no query (upstream), ping = real example.com fetch judged on
  * s/e, JSON extracted from HTML-wrapped 200 before the html retry
  * check, nested retry (all SNI on pinned 216.239.38.120 first,
  * then next IP), no gz/z envelope, upstream headers (no
@@ -77,7 +77,8 @@ class RegressionV22MhrServerlessLaneTest {
     // ---- A. MHR ---------------------------------------------------
 
     @Test fun mhrExecHlEnPingFetchNoGzUpstreamHeaders() {
-        assertTrue(controller.contains("\"hl=en\""))
+        assertTrue(!controller.contains("execQuery = when"))
+        assertTrue(controller.contains("\"r\", true"))
         assertTrue(controller.contains("execQuery"))
         // Ping is the real small fetch, judged on s/e only.
         val ping = controller.substring(

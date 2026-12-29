@@ -232,7 +232,7 @@ object PerAppFront {
                 // IPv6 off: sing-box's own resolution must not hand
                 // back AAAA either. Hijacked app queries get an empty
                 // NODATA for AAAA/HTTPS/SVCB from applyAdultBlock.
-                if (!ipv6) put("strategy", "ipv4_only")
+                if (!ipv6 || lanes.any { it.serverless }) put("strategy", "ipv4_only")
             }
             putJsonArray("inbounds") {
                 addJsonObject {
@@ -317,6 +317,18 @@ object PerAppFront {
                                     put("outbound", DIRECT_TAG)
                                 }
                             }
+                        }
+                    }
+                    // Serverless lanes are TCP-only raw configs: YouTube
+                    // QUIC (UDP/443) routed into the lane blackholes and
+                    // the app never loads (A54 log: sniffed quic
+                    // youtubei/ytimg/googlevideo -> serverless lane).
+                    // Reject UDP/443 for those packages only so the app
+                    // falls back to TCP/TLS through the lane.
+                    lanes.filter { it.serverless }.forEach { lane ->
+                        addJsonObject {
+                            putJsonArray("package_name") { lane.packages.forEach { add(it) } }
+                            put("network", "udp"); put("port", 443); put("action", "reject")
                         }
                     }
                     lanes.forEach { lane ->
@@ -404,7 +416,13 @@ object PerAppFront {
         }
         val prelude = rules.takeWhile(::isPrelude)
         val rest = rules.drop(prelude.size)
-        val laneRules = lanes.map { lane ->
+        val quicReject = lanes.filter { it.serverless }.map { lane ->
+            buildJsonObject {
+                putJsonArray("package_name") { lane.packages.forEach { add(it) } }
+                put("network", "udp"); put("port", 443); put("action", "reject")
+            }
+        }
+        val laneRules = quicReject + lanes.map { lane ->
             buildJsonObject {
                 putJsonArray("package_name") { lane.packages.forEach { add(it) } }
                 put("outbound", lane.outboundTag)

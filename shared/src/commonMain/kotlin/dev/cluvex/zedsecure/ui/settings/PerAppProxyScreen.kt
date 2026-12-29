@@ -241,7 +241,7 @@ fun PerAppProxyScreen(
                         }
                         val laneDetails by PerAppLaneState.details.collectAsState()
                         val laneNoSessionMsg = stringResource(Res.string.per_app_lane_no_session)
-                        laneDetails.entries.sortedBy { it.key }.forEach { (profileId, detail) ->
+                        if (lazyInfoExpanded) laneDetails.entries.sortedBy { it.key }.forEach { (profileId, detail) ->
                             val state = detail.state
                             // Stored names may carry the MAQUE typo; show MASQUE.
                             val laneName = LazyLanePolicy.fixMasqueTypo(
@@ -662,7 +662,7 @@ private fun AppRow(
             Modifier
                 .fillMaxWidth()
                 .clickable(enabled = enabled, onClick = onToggle)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
+                .padding(horizontal = 8.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val platform = LocalPlatform.current
@@ -695,7 +695,7 @@ private fun AppRow(
                         maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 },
-                modifier = Modifier.width(120.dp),
+                modifier = Modifier.width(96.dp),
             )
             Checkbox(checked = checked, onCheckedChange = { onToggle() }, enabled = enabled)
         }
@@ -711,13 +711,13 @@ private fun AppIcon(iconPng: ByteArray?, label: String) {
                 ImageRequest.Builder(platformContext).data(iconPng).build()
             },
             contentDescription = null,
-            modifier = Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)),
+            modifier = Modifier.size(26.dp).clip(RoundedCornerShape(9.dp)),
         )
     } else {
         Surface(
             shape = RoundedCornerShape(9.dp),
             color = MaterialTheme.colorScheme.tertiaryContainer,
-            modifier = Modifier.size(38.dp),
+            modifier = Modifier.size(26.dp),
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Text(

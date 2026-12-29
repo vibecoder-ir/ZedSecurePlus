@@ -102,6 +102,31 @@ internal fun AboutPage(contentPadding: PaddingValues, modifier: Modifier) {
                 art = SettingsArts.License,
             ) { platform.openUri(LICENSE_URL) }
         }
+        SettingsGroup("حقوق سازندگان") {
+            val credits = listOf(
+                "ZedSecure — CluvexStudio" to "AGPL-3.0 · برنامهٔ پایه",
+                "ZedSecurePlus — mosi" to "AGPL-3.0 · فورک پایه",
+                "PattNG — patterniha" to "GPL-3.0 · تنظیمات و Serverless/MITM",
+                "v2rayNG — 2dust" to "GPL-3.0",
+                "Xray-core — XTLS" to "MPL-2.0 · هسته",
+                "sing-box — SagerNet" to "GPL-3.0-or-later · هسته",
+                "Aether — CluvexStudio" to "AGPL-3.0 · MASQUE/WARP",
+                "mhrv-rs — therealaleph" to "MIT · MHR",
+                "MasterHttpRelayVPN — masterking32" to "MIT · ایدهٔ اصلی MHR",
+                "net-merge — net-merge" to "MIT · ادغام وای‌فای و دیتا",
+                "Geph — geph-official" to "MPL-2.0",
+                "Psiphon — Psiphon-Labs" to "GPL-3.0",
+                "Tor — Tor Project" to "BSD-3-Clause",
+                "AmneziaWG — amnezia-vpn" to "MIT",
+                "OpenConnect" to "LGPL-2.1",
+                "Lantern — getlantern" to "GPL-3.0",
+                "بقیهٔ پروژه‌ها و لایسنس کامل" to "فایل NOTICE.md در سورس",
+            )
+            credits.forEach { (title, subtitle) ->
+                SettingsMenuRow(title = title, subtitle = subtitle, art = SettingsArts.License) { }
+            }
+        }
+        AboutFootnote("حق هر سازنده سر جاشه؛ این برنامه روی پروژه‌های متن‌باز بالا ساخته شده و لایسنس هرکدام حفظ شده.")
         AboutFootnote(stringResource(Res.string.about_source_body))
     }
 }
