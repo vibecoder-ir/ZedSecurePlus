@@ -1305,9 +1305,11 @@ class AppsScriptController(
         val client = OkHttpClient.Builder()
             .dns(Dns { listOf(address) })
             .socketFactory(protectedFactory)
-            .sslSocketFactory(sslFactory, trustManager)
-            .apply {
-                if (!clean.verifyUpstreamTls) hostnameVerifier { _, _ -> true }
+            .sslSocketFactory(FrontSniSocketFactory(sslFactory, front), trustManager)
+            .hostnameVerifier { _, session ->
+                !clean.verifyUpstreamTls ||
+                    javax.net.ssl.HttpsURLConnection.getDefaultHostnameVerifier()
+                        .verify(front, session)
             }
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .followRedirects(false)
@@ -1320,7 +1322,6 @@ class AppsScriptController(
             .addNetworkInterceptor { chain ->
                 chain.proceed(
                     chain.request().newBuilder()
-                        .header("Host", hostHeader)
                         .removeHeader("User-Agent")
                         .build(),
                 )
@@ -1328,7 +1329,7 @@ class AppsScriptController(
             .build()
         val path = if (pathAndQuery.startsWith("/")) pathAndQuery else "/$pathAndQuery"
         val request = Request.Builder()
-            .url("https://$front$path")
+            .url("https://$hostHeader$path")
             .header("Accept-Encoding", "gzip")
             .method(
                 method,
@@ -1585,4 +1586,124 @@ class AppsScriptController(
             "content-length", "transfer-encoding", "connection", "content-encoding", "keep-alive",
         )
     }
+}
+
+/**
+ * v25 root cause: OkHttp derives the h2 :authority from the URL
+ * host, NOT from a rewritten Host header. v24 put the front
+ * (www.google.com) in the URL and rewrote Host in an interceptor,
+ * so Google routed by :authority=www.google.com and answered its
+ * own 403 HTML (17399 bytes, every SNI, h1 and h2) — the script
+ * was never hit. Upstream mhrv-rs sets :authority=script.google.com
+ * with TLS SNI=front. So: URL host = script/redirect host, and
+ * this factory forces SNI=front on every socket OkHttp creates,
+ * overriding the SNI OkHttp sets from the URL host, before the
+ * handshake starts.
+ */
+private class FrontSniSocketFactory(
+    private val delegate: SSLSocketFactory,
+    private val front: String,
+) : SSLSocketFactory() {
+    override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+    override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+    override fun createSocket(): Socket = wrap(delegate.createSocket())
+    override fun createSocket(host: String, port: Int): Socket = wrap(delegate.createSocket(host, port))
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+        wrap(delegate.createSocket(host, port, localHost, localPort))
+    override fun createSocket(address: InetAddress, port: Int): Socket =
+        wrap(delegate.createSocket(address, port))
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+        wrap(delegate.createSocket(address, port, localAddress, localPort))
+    override fun createSocket(s: Socket, host: String, port: Int, autoClose: Boolean): Socket =
+        wrap(delegate.createSocket(s, host, port, autoClose))
+    private fun wrap(socket: Socket): Socket =
+        if (socket is SSLSocket) FrontSniSocket(socket, front) else socket
+}
+
+private class FrontSniSocket(
+    private val d: SSLSocket,
+    private val front: String,
+) : SSLSocket() {
+    private fun forceFrontSni() {
+        runCatching {
+            d.sslParameters = d.sslParameters.apply {
+                serverNames = listOf(SNIHostName(front))
+                endpointIdentificationAlgorithm = null
+            }
+        }
+    }
+    override fun startHandshake() { forceFrontSni(); d.startHandshake() }
+    override fun setSSLParameters(params: javax.net.ssl.SSLParameters?) {
+        d.sslParameters = params?.apply {
+            serverNames = listOf(SNIHostName(front))
+            endpointIdentificationAlgorithm = null
+        }
+    }
+    override fun getSSLParameters(): javax.net.ssl.SSLParameters = d.sslParameters
+    override fun getSupportedCipherSuites(): Array<String> = d.supportedCipherSuites
+    override fun getEnabledCipherSuites(): Array<String> = d.enabledCipherSuites
+    override fun setEnabledCipherSuites(suites: Array<String>?) { d.enabledCipherSuites = suites }
+    override fun getSupportedProtocols(): Array<String> = d.supportedProtocols
+    override fun getEnabledProtocols(): Array<String> = d.enabledProtocols
+    override fun setEnabledProtocols(protocols: Array<String>?) { d.enabledProtocols = protocols }
+    override fun getSession(): javax.net.ssl.SSLSession = d.session
+    override fun addHandshakeCompletedListener(listener: javax.net.ssl.HandshakeCompletedListener?) =
+        d.addHandshakeCompletedListener(listener)
+    override fun removeHandshakeCompletedListener(listener: javax.net.ssl.HandshakeCompletedListener?) =
+        d.removeHandshakeCompletedListener(listener)
+    override fun setUseClientMode(mode: Boolean) { d.useClientMode = mode }
+    override fun getUseClientMode(): Boolean = d.useClientMode
+    override fun setNeedClientAuth(need: Boolean) { d.needClientAuth = need }
+    override fun getNeedClientAuth(): Boolean = d.needClientAuth
+    override fun setWantClientAuth(want: Boolean) { d.wantClientAuth = want }
+    override fun getWantClientAuth(): Boolean = d.wantClientAuth
+    override fun setEnableSessionCreation(flag: Boolean) { d.enableSessionCreation = flag }
+    override fun getEnableSessionCreation(): Boolean = d.enableSessionCreation
+    override fun getApplicationProtocol(): String? =
+        if (android.os.Build.VERSION.SDK_INT >= 29) d.applicationProtocol else null
+    override fun getHandshakeSession(): javax.net.ssl.SSLSession? =
+        if (android.os.Build.VERSION.SDK_INT >= 24) d.handshakeSession else null
+    // Socket delegation
+    override fun connect(endpoint: java.net.SocketAddress?) = d.connect(endpoint)
+    override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) = d.connect(endpoint, timeout)
+    override fun bind(bindpoint: java.net.SocketAddress?) = d.bind(bindpoint)
+    override fun getInetAddress(): InetAddress? = d.inetAddress
+    override fun getLocalAddress(): InetAddress? = d.localAddress
+    override fun getPort(): Int = d.port
+    override fun getLocalPort(): Int = d.localPort
+    override fun getRemoteSocketAddress(): java.net.SocketAddress? = d.remoteSocketAddress
+    override fun getLocalSocketAddress(): java.net.SocketAddress? = d.localSocketAddress
+    override fun getChannel(): java.nio.channels.SocketChannel? = d.channel
+    override fun getInputStream(): InputStream = d.inputStream
+    override fun getOutputStream(): OutputStream = d.outputStream
+    override fun setTcpNoDelay(on: Boolean) { d.tcpNoDelay = on }
+    override fun getTcpNoDelay(): Boolean = d.tcpNoDelay
+    override fun setSoLinger(on: Boolean, linger: Int) = d.setSoLinger(on, linger)
+    override fun getSoLinger(): Int = d.soLinger
+    override fun sendUrgentData(data: Int) = d.sendUrgentData(data)
+    override fun setOOBInline(on: Boolean) { d.oOBInline = on }
+    override fun getOOBInline(): Boolean = d.oOBInline
+    override fun setSoTimeout(timeout: Int) { d.soTimeout = timeout }
+    override fun getSoTimeout(): Int = d.soTimeout
+    override fun setSendBufferSize(size: Int) { d.sendBufferSize = size }
+    override fun getSendBufferSize(): Int = d.sendBufferSize
+    override fun setReceiveBufferSize(size: Int) { d.receiveBufferSize = size }
+    override fun getReceiveBufferSize(): Int = d.receiveBufferSize
+    override fun setKeepAlive(on: Boolean) { d.keepAlive = on }
+    override fun getKeepAlive(): Boolean = d.keepAlive
+    override fun setTrafficClass(tc: Int) { d.trafficClass = tc }
+    override fun getTrafficClass(): Int = d.trafficClass
+    override fun setReuseAddress(on: Boolean) { d.reuseAddress = on }
+    override fun getReuseAddress(): Boolean = d.reuseAddress
+    override fun close() = d.close()
+    override fun shutdownInput() = d.shutdownInput()
+    override fun shutdownOutput() = d.shutdownOutput()
+    override fun toString(): String = d.toString()
+    override fun isConnected(): Boolean = d.isConnected
+    override fun isBound(): Boolean = d.isBound
+    override fun isClosed(): Boolean = d.isClosed
+    override fun isInputShutdown(): Boolean = d.isInputShutdown
+    override fun isOutputShutdown(): Boolean = d.isOutputShutdown
+    override fun setPerformancePreferences(connectionTime: Int, latency: Int, bandwidth: Int) =
+        d.setPerformancePreferences(connectionTime, latency, bandwidth)
 }
