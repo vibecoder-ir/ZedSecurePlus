@@ -773,6 +773,9 @@ class StartPlanner(context: Context) {
         lanes: List<PerAppFront.Lane> = activeLanes,
         authUser: String = "",
         authPass: String = "",
+        // Apps Script/MHR main only (bridgeEngine decides): plain
+        // TCP DNS in the front, its block-doh refuses DoH hosts.
+        plainDns: Boolean = false,
     ): String {
         ensureGeoSeeded()
         val settings = settingsRepository.settings.value
@@ -788,6 +791,7 @@ class StartPlanner(context: Context) {
                 settings.buildOptions(GeoAssetsRepository(appContext).allPresent())
                     .copy(blockedPorts = blockedPorts),
                 settings.engineRemoteDns(),
+                plainDns = plainDns,
             )
         } finally {
             activeLanes = previous

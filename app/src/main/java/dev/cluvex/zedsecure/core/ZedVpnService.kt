@@ -2200,10 +2200,23 @@ class ZedVpnService : VpnService() {
         } else {
             ""
         }
+        // Apps Script/MHR in the data plane (main, or cross-chain
+        // carrier/inner — a lane MHR never carries front DNS, that
+        // resolves via the main): its block-doh refuses
+        // cloudflare-dns.com:443, and the front's forced Cloudflare
+        // DoH egresses through it, so every lookup died in a
+        // block-doh loop. Plain TCP DNS for this front only; every
+        // other engine keeps forced DoH, adult rule unchanged.
+        val plainDns = kind == VpnManager.KIND_APPS_SCRIPT ||
+            crossInnerKind == VpnManager.KIND_APPS_SCRIPT ||
+            crossOuterKind == VpnManager.KIND_APPS_SCRIPT
+        if (plainDns) {
+            LogBus.append("I/MHR: stage=front-dns plain ${XrayJsonBuilder.PLAIN_DNS} (no DoH into block-doh)")
+        }
         val front = runCatching {
             StartPlanner(this).engineFront(
                 enginePort, onion, udp, blockedPorts = blockedPorts,
-                lanes = perAppLanes,
+                lanes = perAppLanes, plainDns = plainDns,
             )
         }
             .onFailure { Log.e(TAG, "the routing front could not be built", it) }

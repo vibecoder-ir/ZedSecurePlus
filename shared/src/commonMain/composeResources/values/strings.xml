@@ -421,6 +421,8 @@
     <string name="per_app_apps_retry">Retry</string>
     <string name="per_app_show_system">Show system apps</string>
     <string name="per_app_lazy_lanes">Start lane engines on demand</string>
+    <string name="per_app_lazy_info_show">How it works</string>
+    <string name="per_app_lazy_info_hide">Hide explanation</string>
     <string name="per_app_lazy_lanes_hint">Heavy per-app engines (MASQUE, Firefox, Lantern…) start when their app is first used and stop after about 3 minutes idle, instead of all starting at connect time. Until an engine is up its app waits — traffic never falls back to the main config. Granting usage access lets the engine start as soon as the app opens; without it, the first connection triggers the start. Link lanes are unaffected. Turning this off starts waiting engines now; tap a lane below to start or stop it manually.</string>
     <string name="per_app_lane_state">Lane engine: %1$s</string>
     <string name="per_app_lane_start_now">Start now</string>
@@ -2635,6 +2637,7 @@
     <string name="mitm_ca_status_present">CA pair present in assets: mycert.crt + mycert.key\nSHA-256: %1$s</string>
     <string name="mitm_ca_status_missing">CA pair not complete in assets (need mycert.crt + mycert.key). Import both files, or generate one here.</string>
     <string name="mhr_ca_title">MHR CA (mhr-ca.crt / mhr-ca.key)</string>
+    <string name="mhr_ca_not_ready_warning">MHR CA is not ready yet — generate and install it here first, otherwise HTTPS through fetch/MHR will fail.</string>
     <string name="ca_pair_present">%1$s + %2$s present\nSHA-256: %3$s</string>
     <string name="ca_pair_missing">No %1$s + %2$s pair yet. Generate one here, or import both files.</string>
     <string name="ca_status_installed">Installed in Android user CA store: yes\nFingerprint: %1$s</string>

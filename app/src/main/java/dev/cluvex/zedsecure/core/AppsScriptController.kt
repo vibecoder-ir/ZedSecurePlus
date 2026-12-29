@@ -98,9 +98,22 @@ class AppsScriptController(
             "error" -> Log.e("MHR", msg); else -> Log.i("MHR", msg)
         }
     }
-    private fun nextSni(clean: AppsScriptProfile): String {
-        val pool = clean.sniRotation
-        return pool[Math.floorMod(sniCursor.getAndIncrement(), pool.size)]
+    /**
+     * SNI candidates for one fronted request: the profile front
+     * domain (www.google.com) FIRST, then the rotation pool.
+     * v20 started at the pool head (ww.google.com), whose edge
+     * answered the Host/SNI split with a 403 login HTML page and
+     * the script was never hit. Pool order after the front still
+     * rotates per request so parallel copies spread their retries.
+     */
+    private fun sniCandidates(clean: AppsScriptProfile): List<String> {
+        if (clean.kind != AppsScriptProfile.KIND_MASTER_HTTP_RELAY) {
+            return listOf(clean.frontDomain)
+        }
+        val pool = clean.sniRotation.filter { it != clean.frontDomain }
+        if (pool.isEmpty()) return listOf(clean.frontDomain)
+        val offset = Math.floorMod(sniCursor.getAndIncrement(), pool.size)
+        return listOf(clean.frontDomain) + pool.drop(offset) + pool.take(offset)
     }
 
     val isRunning: Boolean get() = active.get()
@@ -147,15 +160,28 @@ class AppsScriptController(
                         .put("t", JSONObject().put("op", "ping")).toString(),
                     timeoutMs = 30_000,
                 )
+                // Parse it: v20 logged "ping ok" for a 403 HTML
+                // login page because any body counted as success.
+                val obj = parseRelayJson(reply)
+                obj.optString("e").takeIf { it.isNotEmpty() }
+                    ?.let { throw IOException("relay error: $it") }
+                if (!obj.optBoolean("ok")) {
+                    throw IOException("ping reply without ok=true: ${reply.take(200)}")
+                }
                 mhr("info", "stage=ping ok replyBytes=${reply.length}")
             }.onFailure { mhr("error", "stage=ping FAILED: ${it.message}") }
         }
         return true
     }
 
-    /** Real traffic proof (SOCKS CONNECT + HEAD), like Firefox. */
+    /**
+     * Real traffic proof (SOCKS CONNECT + HEAD), like Firefox.
+     * requireHttpOk: this relay answers CONNECT before the fetch
+     * runs and turns a failed fetch into a local 502, so "some
+     * bytes came back" (the shared default) proved nothing here.
+     */
     fun awaitReady(timeoutMs: Int = 60_000): Boolean =
-        active.get() && TunnelReadiness.verify(socksPort, timeoutMs)
+        active.get() && TunnelReadiness.verify(socksPort, timeoutMs, requireHttpOk = true)
 
     @Synchronized
     fun stop() {
@@ -786,8 +812,17 @@ class AppsScriptController(
     }
 
     private fun decodeRelayBody(body: ByteArray, status: Int): String {
-        if (status < 200 || status >= 500) {
-            throw IOException("relay returned HTTP $status: ${body.decodeToString().take(200)}")
+        // >= 400, not >= 500: v20 accepted the 403 HTML login page
+        // as a relay reply and ping/fetch then failed downstream
+        // (or worse, ping logged ok). Redirects never reach here;
+        // roundTrip follows them before decoding.
+        if (status < 200 || status >= 400) {
+            val text = body.decodeToString()
+            val hint = if (text.trimStart().startsWith("<")) {
+                " html-not-json hint=deployment access is not public or quota/login page:" +
+                    " redeploy Apps Script with access=Anyone, new version, then update URL/key"
+            } else ""
+            throw IOException("relay returned HTTP $status:$hint ${text.take(200)}")
         }
         val text = body.decodeToString()
         // {"z": "<base64-gzip>"} envelope when gz:1 was honoured.
@@ -823,7 +858,19 @@ class AppsScriptController(
         }
     }
 
-    /** One fronted HTTPS request; returns status, headers, body. */
+    /**
+     * One fronted HTTPS request; returns status, headers, body.
+     *
+     * Retries the next pinned IP AND the next SNI (front domain
+     * first, then the rotation pool) when an attempt answers
+     * >= 400, an HTML page, or a non-JSON body: v20 returned the
+     * first 403 HTML login page as-is, so a bad SNI/IP edge was
+     * never escaped. Redirects are returned untouched for
+     * [roundTrip] to follow (the googleusercontent GET goes
+     * through this same retry loop). Capped at
+     * [MAX_FRONTED_ATTEMPTS] attempts; every attempt is logged
+     * with its sni/ip/status.
+     */
     private fun frontedRequest(
         method: String,
         pathAndQuery: String,
@@ -832,11 +879,7 @@ class AppsScriptController(
         timeoutMs: Int,
     ): Triple<Int, List<Pair<String, String>>, ByteArray> {
         val clean = profile ?: throw IOException("relay stopped")
-        val front = if (clean.kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY) {
-            nextSni(clean)
-        } else clean.frontDomain
-        mhr("debug", "stage=fronted sni=$front google_ip=${clean.googleIp} verifyTls=${clean.verifyUpstreamTls}")
-        var lastError: Exception? = null
+        val snis = sniCandidates(clean)
         // Upstream MHR dials a pinned Google IP (google_ip
         // 216.239.38.120) with SNI=front, Host=script.google.com.
         // Resolving www.google.com locally can land on an edge that
@@ -845,10 +888,21 @@ class AppsScriptController(
         val pinned = (listOf(clean.googleIp) + listOf(
             "216.239.38.120", "216.239.36.120", "216.239.34.120", "216.239.32.120",
         )).distinct().map { InetAddress.getByName(it) }
-        val resolved = runCatching { InetAddress.getAllByName(front).toList() }.getOrDefault(emptyList())
+        val resolved = runCatching {
+            InetAddress.getAllByName(clean.frontDomain).toList()
+        }.getOrDefault(emptyList())
         val addresses = (pinned + resolved).distinctBy { it.hostAddress }
-        if (addresses.isEmpty()) throw IOException("cannot resolve front domain $front")
-        for (address in addresses) {
+        if (addresses.isEmpty()) throw IOException("cannot resolve front domain ${clean.frontDomain}")
+        mhr("debug", "stage=fronted snis=${snis.take(3)} google_ip=${clean.googleIp} verifyTls=${clean.verifyUpstreamTls}")
+        var lastError: Exception? = null
+        var lastBad: String? = null
+        for (attempt in 0 until MAX_FRONTED_ATTEMPTS) {
+            // Diagonal walk: each retry changes both the SNI and
+            // the pinned IP, so one bad edge combo is left behind
+            // in a single step instead of exhausting every IP
+            // under the same failing SNI first.
+            val front = snis[attempt % snis.size]
+            val address = addresses[attempt % addresses.size]
             var raw: Socket? = null
             try {
                 raw = if (clean.upstreamSocks5.isNotBlank()) {
@@ -914,13 +968,37 @@ class AppsScriptController(
                     responseBody = GZIPInputStream(responseBody.inputStream()).use { it.readBytes() }
                 }
                 runCatching { tls.close() }
-                return Triple(status, responseHead.headers, responseBody)
+                val trimmed = responseBody.decodeToString().trimStart()
+                val html = trimmed.startsWith("<")
+                val json = trimmed.startsWith("{")
+                val retryable = status !in REDIRECT_STATUSES &&
+                    (status < 200 || status >= 400 || html || !json)
+                mhr(
+                    if (retryable) "warn" else "info",
+                    "stage=fronted attempt=${attempt + 1}/$MAX_FRONTED_ATTEMPTS sni=$front " +
+                        "ip=${address.hostAddress} status=$status bytes=${responseBody.size} " +
+                        "html=$html json=$json" + if (retryable) " retry=next-sni-ip" else "",
+                )
+                if (!retryable) return Triple(status, responseHead.headers, responseBody)
+                lastBad = "HTTP $status sni=$front ip=${address.hostAddress} html=$html json=$json" +
+                    if (html) {
+                        " hint=deployment access is not public or quota/login page:" +
+                            " redeploy Apps Script with access=Anyone, new version, then update URL/key"
+                    } else ""
             } catch (e: Exception) {
                 lastError = e
+                mhr(
+                    "warn",
+                    "stage=fronted attempt=${attempt + 1}/$MAX_FRONTED_ATTEMPTS sni=$front " +
+                        "ip=${address.hostAddress} FAILED reason=${e.message} retry=next-sni-ip",
+                )
                 runCatching { raw?.close() }
             }
         }
-        throw IOException("fronted relay request failed: ${lastError?.message}")
+        throw IOException(
+            "fronted relay request failed after $MAX_FRONTED_ATTEMPTS attempts: " +
+                (lastBad ?: lastError?.message ?: "no attempt made"),
+        )
     }
 
     // -- HTTP parsing helpers ------------------------------------------------
@@ -1015,6 +1093,7 @@ class AppsScriptController(
 
     private companion object {
         const val TAG = "AppsScript"
+        const val MAX_FRONTED_ATTEMPTS = 6
         const val CONNECT_TIMEOUT_MS = 10_000
         const val HANDSHAKE_TIMEOUT_MS = 15_000
         const val FETCH_TIMEOUT_MS = 90_000

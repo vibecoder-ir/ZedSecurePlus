@@ -21,9 +21,16 @@ object TunnelReadiness {
         port: Int = PROBE_PORT,
 
         attempts: Int = 1,
+        // Opt-in (Apps Script relay): also parse the HTTP status
+        // line and require < 400. That relay answers CONNECT
+        // before its fetch runs and reports a failed fetch as a
+        // local 502, so the default "any byte back" check called
+        // a dead relay ready. Default off: other engines keep
+        // the exact old behaviour.
+        requireHttpOk: Boolean = false,
     ): Boolean {
         repeat(attempts) { i ->
-            if (attempt(socksPort, timeoutMs, host, port)) return true
+            if (attempt(socksPort, timeoutMs, host, port, requireHttpOk)) return true
             if (i < attempts - 1) Thread.sleep(700)
         }
         return false
@@ -34,6 +41,7 @@ object TunnelReadiness {
         timeoutMs: Int,
         host: String,
         port: Int,
+        requireHttpOk: Boolean,
     ): Boolean = runCatching {
         Socket().use { socket ->
             socket.tcpNoDelay = true
@@ -48,7 +56,23 @@ object TunnelReadiness {
                     .toByteArray(),
             )
             out.flush()
-            input.read() >= 0
+            if (!requireHttpOk) {
+                input.read() >= 0
+            } else {
+                // Status line only, e.g. "HTTP/1.1 502 Bad Gateway".
+                val line = StringBuilder()
+                while (line.length < 2048) {
+                    val b = input.read()
+                    if (b < 0 || b == '\n'.code) break
+                    if (b != '\r'.code) line.append(b.toChar())
+                }
+                val status = line.toString().split(' ').getOrNull(1)?.toIntOrNull()
+                val ok = status != null && status < 400
+                if (!ok) {
+                    Log.w(TAG, "readiness probe via 127.0.0.1:$socksPort not ready: statusLine='$line'")
+                }
+                ok
+            }
         }
     }.getOrElse {
         Log.w(TAG, "readiness probe via 127.0.0.1:$socksPort failed: ${it.message}")

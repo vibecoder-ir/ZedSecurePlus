@@ -25,6 +25,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SheetValue
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
@@ -152,6 +153,26 @@ fun AppsScriptSheet(
                 onSelect = { kind = it },
             )
             RelayField(name, Res.string.manual_remark) { name = it }
+            // MHR CA prominence (v21): right after title/name,
+            // before import/mode/network sections, so a missing
+            // CA is seen first instead of buried at the bottom.
+            // Fetch/MHR HTTPS leaves are signed by the MHR CA
+            // (mhr-ca.*), separate from MITM mycert.* — shown for
+            // MasterHttpRelay and for Zyrln fetch/auto alike
+            // (auto can fall back to fetch).
+            if (kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY || mode != AppsScriptProfile.MODE_TUNNEL) {
+                Text(
+                    stringResource(Res.string.mhr_ca_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                PersonalCaControls(PersonalCaKind.MHR, prominentWarning = true)
+                Text(
+                    stringResource(Res.string.mhr_cert_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             RelayField(importJson, Res.string.apps_script_import_json, minLines = 2) { importJson = it }
             OutlinedButton(
                 enabled = importJson.isNotBlank(),
@@ -358,22 +379,6 @@ fun AppsScriptSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
-            // Fetch/MHR HTTPS leaves are signed by the MHR CA
-            // (mhr-ca.*), separate from MITM mycert.* — shown for
-            // MasterHttpRelay and for Zyrln fetch/auto alike.
-            if (kind == AppsScriptProfile.KIND_MASTER_HTTP_RELAY || mode != AppsScriptProfile.MODE_TUNNEL) {
-                Text(
-                    stringResource(Res.string.mhr_ca_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                PersonalCaControls(PersonalCaKind.MHR)
-                Text(
-                    stringResource(Res.string.mhr_cert_note),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
             Text(
                 stringResource(Res.string.apps_script_mode_note),
                 style = MaterialTheme.typography.bodySmall,
@@ -474,7 +479,7 @@ fun MitmSheet(
  * it). The private key is never exported here.
  */
 @Composable
-private fun PersonalCaControls(kind: PersonalCaKind) {
+private fun PersonalCaControls(kind: PersonalCaKind, prominentWarning: Boolean = false) {
     val platform = LocalPlatform.current
     val scope = rememberCoroutineScope()
     var info by remember(kind) { mutableStateOf(platform.caInfo(kind)) }
@@ -488,46 +493,32 @@ private fun PersonalCaControls(kind: PersonalCaKind) {
     suspend fun refresh() {
         info = withContext(Dispatchers.IO) { platform.caInfo(kind) }
     }
-    when {
-        !info.supported -> Text(
-            stringResource(Res.string.mitm_ca_unsupported),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.error,
-        )
-        !info.present -> Text(
-            stringResource(Res.string.ca_pair_missing, kind.certFile, kind.keyFile),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        else -> {
-            Text(
-                stringResource(
-                    Res.string.ca_pair_present,
-                    kind.certFile,
-                    kind.keyFile,
-                    info.fingerprintShort,
-                ),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                when (info.installed) {
-                    true -> stringResource(Res.string.ca_status_installed, info.fingerprintShort)
-                    false -> stringResource(
-                        Res.string.ca_status_not_installed,
-                        kind.certFile,
-                        info.fingerprintShort,
-                    )
-                    null -> stringResource(Res.string.ca_status_unknown, info.fingerprintShort)
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = if (info.installed == true) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.error
-                },
-            )
+    // Prominent warning (MHR sheet only; MITM sheet passes
+    // prominentWarning=false and is unchanged): not-installed /
+    // unknown / missing CA sits in an errorContainer surface so
+    // it cannot be scrolled past unnoticed.
+    val warnNotInstalled = prominentWarning && info.installed != true
+    if (warnNotInstalled) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.errorContainer,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    stringResource(Res.string.mhr_ca_not_ready_warning),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                PersonalCaStatus(kind, info, onErrorContainer = true)
+            }
         }
+    } else {
+        PersonalCaStatus(kind, info, onErrorContainer = false)
     }
     if (info.supported && !info.present) {
         Button(
@@ -617,6 +608,66 @@ private fun PersonalCaControls(kind: PersonalCaKind) {
             shape = RoundedCornerShape(18.dp),
             modifier = Modifier.fillMaxWidth().height(48.dp),
         ) { Text(stringResource(Res.string.ca_import_file, kind.certFile, kind.keyFile)) }
+    }
+}
+
+/** Status texts of one personal CA pair; [onErrorContainer] recolors them for the warning surface. */
+@Composable
+private fun PersonalCaStatus(
+    kind: PersonalCaKind,
+    info: dev.cluvex.zedsecure.ui.platform.MitmCaInfo,
+    onErrorContainer: Boolean,
+) {
+    val muted = if (onErrorContainer) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val alert = if (onErrorContainer) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.error
+    }
+    when {
+        !info.supported -> Text(
+            stringResource(Res.string.mitm_ca_unsupported),
+            style = MaterialTheme.typography.bodyMedium,
+            color = alert,
+        )
+        !info.present -> Text(
+            stringResource(Res.string.ca_pair_missing, kind.certFile, kind.keyFile),
+            style = MaterialTheme.typography.bodyMedium,
+            color = muted,
+        )
+        else -> {
+            Text(
+                stringResource(
+                    Res.string.ca_pair_present,
+                    kind.certFile,
+                    kind.keyFile,
+                    info.fingerprintShort,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = muted,
+            )
+            Text(
+                when (info.installed) {
+                    true -> stringResource(Res.string.ca_status_installed, info.fingerprintShort)
+                    false -> stringResource(
+                        Res.string.ca_status_not_installed,
+                        kind.certFile,
+                        info.fingerprintShort,
+                    )
+                    null -> stringResource(Res.string.ca_status_unknown, info.fingerprintShort)
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = if (info.installed == true) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    alert
+                },
+            )
+        }
     }
 }
 

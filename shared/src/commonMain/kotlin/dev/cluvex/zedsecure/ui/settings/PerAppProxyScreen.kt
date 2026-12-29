@@ -79,6 +79,9 @@ fun PerAppProxyScreen(
     val platform = LocalPlatform.current
     var query by rememberSaveable { mutableStateOf("") }
     var showSystem by rememberSaveable { mutableStateOf(false) }
+    // Long lazy-lane explanation collapsed by default so the
+    // search field + app list are reachable immediately (v21).
+    var lazyInfoExpanded by rememberSaveable { mutableStateOf(false) }
 
     if (!platform.supportsPerAppProxy) {
         Column(modifier.fillMaxSize().padding(contentPadding)) {
@@ -213,11 +216,28 @@ fun PerAppProxyScreen(
                         stringResource(Res.string.per_app_lazy_lanes),
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    Text(
-                        stringResource(Res.string.per_app_lazy_lanes_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    TextButton(
+                        onClick = { lazyInfoExpanded = !lazyInfoExpanded },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                    ) {
+                        Text(
+                            stringResource(
+                                if (lazyInfoExpanded) {
+                                    Res.string.per_app_lazy_info_hide
+                                } else {
+                                    Res.string.per_app_lazy_info_show
+                                },
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
+                    if (lazyInfoExpanded) {
+                        Text(
+                            stringResource(Res.string.per_app_lazy_lanes_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     val laneDetails by PerAppLaneState.details.collectAsState()
                     val laneNoSessionMsg = stringResource(Res.string.per_app_lane_no_session)
                     laneDetails.entries.sortedBy { it.key }.forEach { (profileId, detail) ->

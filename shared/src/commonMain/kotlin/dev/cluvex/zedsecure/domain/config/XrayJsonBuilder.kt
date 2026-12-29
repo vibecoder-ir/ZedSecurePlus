@@ -309,24 +309,47 @@ object XrayJsonBuilder {
         }
     }
 
+    /**
+     * Plain (non-DoH) resolver for an engine front whose engine
+     * refuses DoH hostnames — Apps Script / MasterHttpRelay with
+     * block-doh on: the front's own Cloudflare DoH dial egressed
+     * through MHR, which refused cloudflare-dns.com:443, so every
+     * lookup died (closed pipe) before any app traffic. TCP DNS to
+     * a literal IP has no hostname for block-doh to refuse; the
+     * DNS-module dial is routed direct (see dnsRoutingRules), not
+     * through the engine — MHR fetch mode only speaks 80/443, so
+     * a proxied :53 dial would be refused too. This is the
+     * system-DNS fallback block-doh is designed to force, kept
+     * inside the front so the adult rule still sees app traffic.
+     * Same tcp://host:53 form [streamDns] emits for Xray servers.
+     */
+    const val PLAIN_DNS = "tcp://1.1.1.1:53"
+
     fun buildEngineFront(
         front: EngineFront,
         socksPort: Int = LocalProxy.SOCKS_PORT,
         options: BuildOptions = BuildOptions(),
         remoteDns: String = ENGINE_REMOTE_DNS,
+        plainDns: Boolean = false,
     ): String {
         // [remoteDns] is accepted for call-site compatibility but ignored:
         // dns() forces normal Cloudflare DoH for every engine behind
         // this front (Aether/Psiphon/Lantern/Geph/Tor/… inherit the
         // adult routing rule + Cloudflare resolver from assemble()).
+        // The one exception is [plainDns] (Apps Script/MHR main, set
+        // by ZedVpnService.bridgeEngine): that engine's block-doh
+        // refuses the DoH hostname itself, so the front resolves
+        // over plain TCP DNS instead. Adult routing is unchanged.
         @Suppress("UNUSED_PARAMETER") val ignoredRemoteDns = remoteDns
+        val resolver = if (plainDns) PLAIN_DNS else AdultBlock.CLOUDFLARE_DOH
         val frontOptions = options.copy(
             carrier = false,
             localDns = true,
             dialerSocksPort = null,
             serverDns = emptyList(),
-            remoteDns = AdultBlock.CLOUDFLARE_DOH,
-            directDns = AdultBlock.CLOUDFLARE_DOH,
+            remoteDns = resolver,
+            directDns = resolver,
+            plainDns = plainDns,
             engineFront = front,
         )
         return assemble(socksPort, frontOptions, forSpeedtest = false) {
@@ -932,7 +955,7 @@ object XrayJsonBuilder {
                         }
                     }
 
-                    dnsRoutingRules(dnsSplit).forEach { add(it) }
+                    dnsRoutingRules(dnsSplit, options.plainDns).forEach { add(it) }
 
                     if (options.engineFront?.onion == true) {
                         addJsonObject {
@@ -1090,12 +1113,19 @@ object XrayJsonBuilder {
         val ruleGroups: Map<String, RuleGroup> = emptyMap(),
 
         val ruleGroupTuning: AutoSelectTuning = AutoSelectTuning(),
-        // Ignored by dns(), which forces normal Cloudflare DoH. Kept
-        // as fields so settings plumbing compiles unchanged.
+        // Ignored by dns(), which forces normal Cloudflare DoH
+        // (or [PLAIN_DNS] when [plainDns]). Kept as fields so
+        // settings plumbing compiles unchanged.
         val remoteDns: String = AdultBlock.CLOUDFLARE_DOH,
 
         val serverDns: List<String> = emptyList(),
         val directDns: String = AdultBlock.CLOUDFLARE_DOH,
+
+        // Engine-front only (buildEngineFront): resolve over plain
+        // TCP DNS instead of Cloudflare DoH because the engine
+        // behind the front (Apps Script/MHR, block-doh) refuses
+        // DoH hostnames. Default false = forced DoH, unchanged.
+        val plainDns: Boolean = false,
         val muxEnabled: Boolean = false,
         val muxConcurrency: Int = 8,
         val fragmentEnabled: Boolean = false,
@@ -1413,8 +1443,8 @@ object XrayJsonBuilder {
         )
     }
 
-    private fun dnsRoutingRules(split: DnsSplit): List<JsonObject> {
-        if (!split.enabled) return emptyList()
+    private fun dnsRoutingRules(split: DnsSplit, plainDns: Boolean = false): List<JsonObject> {
+        if (!split.enabled && !plainDns) return emptyList()
         return buildList {
             if (split.domesticServers.isNotEmpty()) add(
                 buildJsonObject {
@@ -1427,7 +1457,11 @@ object XrayJsonBuilder {
             add(
                 buildJsonObject {
                     put("type", "field")
-                    put("outboundTag", "proxy")
+                    // Plain DNS (Apps Script/MHR front) dials direct:
+                    // through the engine it would hit block-doh /
+                    // fetch-mode's 80/443-only refusal. Forced DoH
+                    // keeps riding the proxy exactly as before.
+                    put("outboundTag", if (plainDns) "direct" else "proxy")
                     putJsonArray("inboundTag") { add(TAG_DNS_MODULE) }
                 },
             )
@@ -1435,13 +1469,17 @@ object XrayJsonBuilder {
     }
 
     private fun dns(options: BuildOptions, split: DnsSplit) = buildJsonObject {
-        // Every resolver is forced to normal Cloudflare DoH.
-        // options.remoteDns / directDns / serverDns (user settings,
-        // per-server DNS) are deliberately ignored here. Adult
-        // filtering is routing-only (see AdultBlock); the split
-        // below only decides which outbound carries the DoH query
-        // (proxy vs direct for domestic/LAN/endpoint names).
-        val doh = AdultBlock.CLOUDFLARE_DOH
+        // Every resolver is forced to normal Cloudflare DoH —
+        // except an Apps Script/MHR engine front (options.plainDns),
+        // whose block-doh refuses the DoH hostname when the query
+        // egresses through the engine; it gets plain TCP DNS to a
+        // literal IP instead (see PLAIN_DNS). options.remoteDns /
+        // directDns / serverDns (user settings, per-server DNS) are
+        // deliberately ignored here either way. Adult filtering is
+        // routing-only (see AdultBlock); the split below only
+        // decides which outbound carries the query (proxy vs direct
+        // for domestic/LAN/endpoint names).
+        val doh = if (options.plainDns) PLAIN_DNS else AdultBlock.CLOUDFLARE_DOH
         val hosts = options.dnsHosts.split(',', '\n').mapNotNull {
             val e = it.trim()
             val i = e.lastIndexOf(':')
@@ -1452,7 +1490,10 @@ object XrayJsonBuilder {
             .filterNot { AdultBlock.matches(it.first) }
             .filterNot { it.first.equals(AdultBlock.CLOUDFLARE_DOH_HOST, ignoreCase = true) }
 
-        val dnsServerHosts = listOf(
+        // Pin the DoH hostname so bootstrapping it needs no lookup;
+        // plain DNS dials a literal IP, so no pin (and no
+        // cloudflare-dns.com string for MHR block-doh to refuse).
+        val dnsServerHosts = if (options.plainDns) emptyList() else listOf(
             AdultBlock.CLOUDFLARE_DOH_HOST to KNOWN_DNS_HOSTS.getValue(AdultBlock.CLOUDFLARE_DOH_HOST),
         )
 
