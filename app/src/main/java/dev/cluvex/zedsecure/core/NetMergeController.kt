@@ -68,6 +68,10 @@ object NetMergeController {
         @Volatile var network: Network? = null,
         @Volatile var downKbps: Int = 0,
         @Volatile var validated: Boolean = false,
+        @Volatile var dns: List<String> = emptyList(),
+        @Volatile var subnets: List<String> = emptyList(),
+        @Volatile var hasV4: Boolean = true,
+        @Volatile var hasV6: Boolean = false,
     ) {
         val picks = AtomicLong(0)
         val bytesUp = AtomicLong(0)
@@ -82,6 +86,10 @@ object NetMergeController {
     private val openDatagrams = ConcurrentHashMap.newKeySet<DatagramSocket>()
 
     @Volatile private var server: ServerSocket? = null
+    // Real net-merge Go Balancer process (libnetmerge.so); 0 = Kotlin fallback.
+    @Volatile private var goProcess: Process? = null
+    @Volatile private var goPort: Int = 0
+    @Volatile private var goStdin: java.io.BufferedWriter? = null
     @Volatile private var splitEvenly = false
     @Volatile private var protectSocket: ((Socket) -> Boolean)? = null
     @Volatile private var protectDatagram: ((DatagramSocket) -> Boolean)? = null
@@ -92,7 +100,7 @@ object NetMergeController {
     }
 
     val isRunning: Boolean get() = running.get()
-    val port: Int get() = server?.localPort ?: 0
+    val port: Int get() = if (goPort != 0) goPort else server?.localPort ?: 0
 
     /** Live requested networks by kind, for the IP/ISP probe. */
     fun networksByKind(): Map<String, Network> =
@@ -131,7 +139,8 @@ object NetMergeController {
             LogBus.append("E/NetMerge: stage=start failed: no ConnectivityManager")
             return -1
         }
-        val srv = runCatching {
+        val go = startGoCore(context)
+        val srv = if (go > 0) null else runCatching {
             ServerSocket().apply {
                 reuseAddress = true
                 bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0))
@@ -155,14 +164,14 @@ object NetMergeController {
             val callback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     entry(kind).network = network
-                    cm.getNetworkCapabilities(network)?.let { updateCaps(kind, it) }
+                    cm.getNetworkCapabilities(network)?.let { updateCaps(kind, it, cm, network) }
                     logNetworks("available $kind")
                     publish()
                 }
 
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                     entry(kind).network = network
-                    updateCaps(kind, caps)
+                    updateCaps(kind, caps, cm, network)
                     publish()
                 }
 
@@ -189,7 +198,7 @@ object NetMergeController {
                 }
         }
 
-        pool.execute {
+        if (srv != null) pool.execute {
             while (running.get()) {
                 val client = runCatching { srv.accept() }.getOrNull() ?: break
                 pool.execute { handleClient(client) }
@@ -206,12 +215,87 @@ object NetMergeController {
         }, "zed-netmerge-stats").apply { isDaemon = true; start() }
 
         LogBus.append(
-            "I/NetMerge: stage=start port=${srv.localPort} splitEvenly=$splitEvenly " +
+            "I/NetMerge: stage=start port=$port engine=${if (goPort != 0) "go-balancer" else "kotlin-fallback"} splitEvenly=$splitEvenly " +
                 "per-connection load balance (not bonding: one connection = one network; " +
                 "aggregate only with parallel connections; mux stripped)",
         )
         publish()
-        return srv.localPort
+        return port
+    }
+
+    /** Launch the vendored net-merge Go core; returns its SOCKS port or 0. */
+    private fun startGoCore(context: Context): Int {
+        val bin = java.io.File(context.applicationInfo.nativeLibraryDir, "libnetmerge.so")
+        if (!bin.exists()) {
+            LogBus.append("W/NetMerge: stage=go-core libnetmerge.so missing, kotlin fallback")
+            return 0
+        }
+        return runCatching {
+            val proc = ProcessBuilder(bin.absolutePath).redirectErrorStream(true).start()
+            val reader = proc.inputStream.bufferedReader()
+            val first = java.util.concurrent.Executors.newSingleThreadExecutor().submit<String?> {
+                reader.readLine()
+            }.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            val p = first?.removePrefix("PORT ")?.trim()?.toIntOrNull() ?: 0
+            if (p <= 0) {
+                LogBus.append("W/NetMerge: stage=go-core bad start line: $first, kotlin fallback")
+                proc.destroy()
+                return@runCatching 0
+            }
+            goProcess = proc
+            goPort = p
+            goStdin = proc.outputStream.bufferedWriter()
+            pool.execute {
+                runCatching {
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.startsWith("STATS ")) applyGoStats(line.removePrefix("STATS "))
+                        else LogBus.append("I/NetMerge: stage=go-core $line")
+                    }
+                }
+                if (running.get() && goProcess === proc) {
+                    LogBus.append("E/NetMerge: stage=go-core exited; restart merge to fall back")
+                    goPort = 0
+                }
+            }
+            LogBus.append("I/NetMerge: stage=go-core started port=$p (net-merge Balancer, MIT)")
+            p
+        }.getOrElse {
+            LogBus.append("W/NetMerge: stage=go-core failed: ${it.message}, kotlin fallback")
+            0
+        }
+    }
+
+    private fun applyGoStats(json: String) {
+        // Minimal field extraction; shape is netmerge.Stats() JSON array.
+        for (e in entries) {
+            val obj = Regex("\\{[^}]*\"name\":\"" + e.kind + "\"[^}]*\\}").find(json)?.value ?: continue
+            fun num(k: String) = Regex("\"" + k + "\":([0-9]+)").find(obj)?.groupValues?.get(1)?.toLongOrNull()
+            num("total")?.let { e.picks.set(it) }
+            num("bytesOut")?.let { e.bytesUp.set(it) }
+            num("bytesIn")?.let { e.bytesDown.set(it) }
+        }
+        publish()
+    }
+
+    /** Push current networks (handle/DNS/subnets) to the Go Balancer. */
+    private fun pushGoNetworks() {
+        val stdin = goStdin ?: return
+        if (goPort == 0) return
+        fun arr(list: List<String>) = list.joinToString(",", "[", "]") { "\"" + it + "\"" }
+        val nets = eligible().joinToString(",", "[", "]") { e ->
+            val handle = e.network?.networkHandle?.toString() ?: "0"
+            "{\"name\":\"" + e.kind + "\",\"handle\":\"" + handle + "\"," +
+                "\"v4\":" + e.hasV4 + ",\"v6\":" + e.hasV6 + ",\"weight\":0," +
+                "\"downKbps\":" + e.downKbps + ",\"subnets\":" + arr(e.subnets) +
+                ",\"dns\":" + arr(e.dns) + "}"
+        }
+        val line = "{\"networks\":" + nets + ",\"auto\":" + (!splitEvenly) + "}"
+        pool.execute {
+            runCatching {
+                synchronized(stdin) { stdin.write(line); stdin.newLine(); stdin.flush() }
+            }.onFailure { LogBus.append("W/NetMerge: stage=go-core push failed: ${it.message}") }
+        }
     }
 
     @Synchronized
@@ -225,6 +309,9 @@ object NetMergeController {
         callbacks.clear()
         runCatching { server?.close() }
         server = null
+        runCatching { goStdin?.close() }
+        runCatching { goProcess?.destroy() }
+        goProcess = null; goPort = 0; goStdin = null
         openSockets.forEach { runCatching { it.close() } }
         openSockets.clear()
         openDatagrams.forEach { runCatching { it.close() } }
@@ -244,10 +331,26 @@ object NetMergeController {
 
     private fun entry(kind: String): NetEntry = entries.first { it.kind == kind }
 
-    private fun updateCaps(kind: String, caps: NetworkCapabilities) {
+    private fun updateCaps(
+        kind: String,
+        caps: NetworkCapabilities,
+        cm: ConnectivityManager? = null,
+        network: Network? = null,
+    ) {
         val e = entry(kind)
         e.downKbps = caps.linkDownstreamBandwidthKbps
         e.validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        if (cm != null && network != null) {
+            runCatching {
+                val lp = cm.getLinkProperties(network)
+                e.dns = lp?.dnsServers.orEmpty().mapNotNull { it.hostAddress }
+                e.subnets = lp?.linkAddresses.orEmpty().map {
+                    (it.address.hostAddress?.substringBefore('%') ?: "") + "/" + it.prefixLength
+                }
+                e.hasV4 = lp?.linkAddresses.orEmpty().any { it.address is java.net.Inet4Address }
+                e.hasV6 = lp?.linkAddresses.orEmpty().any { it.address is java.net.Inet6Address }
+            }
+        }
     }
 
     /**
@@ -300,6 +403,7 @@ object NetMergeController {
 
     internal fun publish() {
         if (!running.get()) return
+        pushGoNetworks()
         val list = eligible()
         val shares = sharesOf(list)
         val measured = NetMergeWeights.measuredShares(

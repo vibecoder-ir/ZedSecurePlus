@@ -2527,6 +2527,11 @@
     <string name="per_app_config_no_match">No config matches.</string>
     <string name="per_app_config_lane_unsupported">This type cannot run as a per-app lane yet.</string>
     <string name="per_app_config_hint">Apps with their own config always go through it; the rest use the main config. Reconnect to apply.</string>
+    <string name="config_apps_menu">Apps for this config</string>
+    <string name="config_apps_count">%1$d apps assigned to this config</string>
+    <string name="config_apps_assigned_other">Now on: %1$s — checking moves it here</string>
+    <string name="config_apps_hint">Checked apps always go through this config; the rest use the main config. Reconnect to apply.</string>
+    <string name="config_apps_no_match">No app matches.</string>
     <string name="mlm_add_title">MLM engines</string>
     <string name="apps_script_add_title">Zyrln / MasterHttpRelay (Apps Script)</string>
     <string name="apps_script_added">Apps Script profile added</string>

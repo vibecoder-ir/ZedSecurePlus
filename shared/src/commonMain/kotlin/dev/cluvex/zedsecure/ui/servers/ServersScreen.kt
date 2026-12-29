@@ -97,6 +97,7 @@ import dev.cluvex.zedsecure.core.AutoSelect
 import dev.cluvex.zedsecure.domain.config.AutoSelectIds
 import dev.cluvex.zedsecure.domain.config.ConfigParseException
 import dev.cluvex.zedsecure.domain.config.VpnProfile
+import dev.cluvex.zedsecure.domain.model.AppSettings
 import dev.cluvex.zedsecure.ui.onboarding.TourTargets
 import dev.cluvex.zedsecure.ui.onboarding.tourTarget
 import dev.cluvex.zedsecure.ui.glass.glassChrome
@@ -149,6 +150,13 @@ fun ServersScreen(
     dnsPoolText: String = "",
     dnsPoolFullVerification: Boolean = false,
     onDnsPoolChange: ((Boolean, String, Boolean) -> Unit)? = null,
+
+    // Config-side per-app picker ("Apps for this config"): the same
+    // settings + updater the per-app screen uses, so both edit the
+    // one perAppAssignments map. Null (other callers / previews)
+    // hides the menu item instead of showing a decorative one.
+    settings: AppSettings? = null,
+    onUpdateSettings: (((AppSettings) -> AppSettings) -> Unit)? = null,
 ) {
     val platform = LocalPlatform.current
     val scope = rememberCoroutineScope()
@@ -363,6 +371,7 @@ fun ServersScreen(
     var showSubs by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<VpnProfile?>(null) }
     var deleteTarget by remember { mutableStateOf<VpnProfile?>(null) }
+    var configAppsTarget by remember { mutableStateOf<VpnProfile?>(null) }
     var updating by remember { mutableStateOf(false) }
     var pingMenu by remember { mutableStateOf(false) }
 
@@ -1401,6 +1410,15 @@ fun ServersScreen(
                         if (confirmRemove) deleteTarget = profile else repository.remove(profile.id)
                     }
                     val subscriptionName = subscriptions.firstOrNull { it.id == profile.subscriptionId }?.name
+                    // Null hides the item: no settings threaded in, or
+                    // a platform without per-app routing (same gate
+                    // as the Apps tab).
+                    val onApps: (() -> Unit)? =
+                        if (settings != null && onUpdateSettings != null && platform.supportsPerAppProxy) {
+                            { configAppsTarget = profile }
+                        } else {
+                            null
+                        }
                     if (noir) {
                         val typeLabel = if (profile.isCustom) stringResource(Res.string.servers_custom_config) else profile.transportLabel
                         val moveGroup = if (subscriptions.isNotEmpty()) onMoveGroup else null
@@ -1439,6 +1457,7 @@ fun ServersScreen(
                                 onEdit = onEdit,
                                 onRename = onRename,
                                 onMoveGroup = moveGroup,
+                                onApps = onApps,
                                 onPingTcp = onPingTcp,
                                 onPingReal = onPingReal,
                                 onDelete = onDelete,
@@ -1474,6 +1493,7 @@ fun ServersScreen(
                                 onEdit = onEdit,
                                 onRename = onRename,
                                 onMoveGroup = onMoveGroup,
+                                onApps = onApps,
                                 onPingTcp = onPingTcp,
                                 onPingReal = onPingReal,
                                 onDelete = onDelete,
@@ -1509,6 +1529,7 @@ fun ServersScreen(
                                 onEdit = onEdit,
                                 onRename = onRename,
                                 onMoveGroup = onMoveGroup,
+                                onApps = onApps,
                                 onPingTcp = onPingTcp,
                                 onPingReal = onPingReal,
                                 onDelete = onDelete,
@@ -1531,6 +1552,7 @@ fun ServersScreen(
                             onRename = onRename,
                             onEdit = onEdit,
                             onMoveGroup = onMoveGroup,
+                            onApps = onApps,
                             onPingTcp = onPingTcp,
                             onPingReal = onPingReal,
                             onDelete = onDelete,
@@ -2893,6 +2915,22 @@ fun ServersScreen(
         )
     }
 
+    // Config-side per-app picker; same settings map the per-app
+    // screen edits, so both sides stay in sync.
+    val configAppsSettings = settings
+    val configAppsUpdate = onUpdateSettings
+    if (configAppsSettings != null && configAppsUpdate != null) {
+        configAppsTarget?.let { target ->
+            ConfigAppsSheet(
+                profile = target,
+                settings = configAppsSettings,
+                configNames = profiles.associate { it.id to it.name },
+                onUpdate = configAppsUpdate,
+                onDismiss = { configAppsTarget = null },
+            )
+        }
+    }
+
     deleteTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
@@ -2991,6 +3029,7 @@ private fun ServerCard(
     onEdit: () -> Unit,
 
     onMoveGroup: (() -> Unit)? = null,
+    onApps: (() -> Unit)? = null,
 
     selecting: Boolean = false,
     isSelected: Boolean = false,
@@ -3119,6 +3158,7 @@ private fun ServerCard(
                         onEdit = onEdit,
                         onRename = onRename,
                         onMoveGroup = onMoveGroup,
+                        onApps = onApps,
                         onPingTcp = onPingTcp,
                         onPingReal = onPingReal,
                         onDelete = onDelete,
@@ -3963,6 +4003,7 @@ private fun androidx.compose.foundation.layout.ColumnScope.ServerMenuItems(
     onEdit: () -> Unit,
     onRename: () -> Unit,
     onMoveGroup: (() -> Unit)?,
+    onApps: (() -> Unit)? = null,
     onPingTcp: () -> Unit,
     onPingReal: () -> Unit,
     onDelete: () -> Unit,
@@ -4002,6 +4043,14 @@ private fun androidx.compose.foundation.layout.ColumnScope.ServerMenuItems(
             icon = Res.drawable.ic_add_link,
             glassIcon = dev.cluvex.zedsecure.ui.glass.GlassIcons.Folder,
             onClick = { close(); move() },
+        )
+    }
+    onApps?.let { apps ->
+        dev.cluvex.zedsecure.ui.glass.ZedMenuItem(
+            text = stringResource(Res.string.config_apps_menu),
+            icon = Res.drawable.ic_fill_apps,
+            glassIcon = dev.cluvex.zedsecure.ui.glass.GlassIcons.Apps,
+            onClick = { close(); apps() },
         )
     }
 

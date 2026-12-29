@@ -500,6 +500,8 @@ fun MainScaffold(
                             )
                         }
                     },
+                    settings = settings,
+                    onUpdateSettings = onUpdateSettings,
                 )
                 TopDestination.Vault -> VaultScreen(
                     repository = configRepository,

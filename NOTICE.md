@@ -21,7 +21,7 @@ full license texts live in each upstream repo and in the preserved `NOTICE` file
 | mhrv-rs (MasterHttpRelayVPN-RUST) | therealaleph | MIT | تنظیمات و رفتار MHR |
 | MasterHttpRelayVPN | masterking32 | MIT | ایده و پیاده‌سازی اصلی MHR |
 | MasterDnsVPN | Amin Mahmoudi (masterking32) | MIT | DNS tunnel |
-| net-merge/android | net-merge | MIT | ایدهٔ ادغام وای‌فای+دیتا (بازپیاده‌سازی) |
+| net-merge/android | Rohit Mahto + SenseiRedsmoke | MIT | هستهٔ Go ادغام وای‌فای+دیتا (Balancer/Scheduler در native/netmerge، با SOCKS5/UDP و DNS پین‌شده) |
 | Geph (geph5) | geph-official | MPL-2.0 | موتور Geph |
 | Psiphon | Psiphon-Labs | GPL-3.0 | موتور Psiphon |
 | Tor / obfs4 / Snowflake | Tor Project | BSD-3-Clause | Tor |

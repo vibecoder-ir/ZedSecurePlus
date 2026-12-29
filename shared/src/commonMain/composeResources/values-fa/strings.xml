@@ -2497,6 +2497,11 @@
     <string name="per_app_config_no_match">کانفیگی پیدا نشد.</string>
     <string name="per_app_config_lane_unsupported">این نوع هنوز به‌صورت lane جدا اجرا نمی‌شود.</string>
     <string name="per_app_config_hint">اپ‌هایی که کانفیگ جدا دارند همیشه از همان می‌روند؛ بقیه از کانفیگ اصلی. برای اعمال، دوباره وصل شو.</string>
+    <string name="config_apps_menu">اپ‌های این کانفیگ</string>
+    <string name="config_apps_count">%1$d اپ به این کانفیگ اختصاص داده شده</string>
+    <string name="config_apps_assigned_other">الان روی «%1$s» است — تیک زدن منتقلش می‌کند اینجا</string>
+    <string name="config_apps_hint">اپ‌های تیک‌خورده همیشه از این کانفیگ می‌روند؛ بقیه از کانفیگ اصلی. برای اعمال، دوباره وصل شو.</string>
+    <string name="config_apps_no_match">اپی پیدا نشد.</string>
     <string name="mlm_add_title">موتورهای MLM</string>
     <string name="apps_script_add_title">Zyrln / MasterHttpRelay (Apps Script)</string>
     <string name="apps_script_added">پروفایل Apps Script اضافه شد</string>
