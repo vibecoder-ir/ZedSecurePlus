@@ -2167,7 +2167,8 @@ object XrayJsonBuilder {
             // exactly like the per-app front treats it.
             // Non-serverless raw + non-serverless lane keeps the
             // hijack into its forced-Cloudflare module.
-            val dnsRule = if (app.blocked) emptyList() // v26 poison fix else listOf(buildJsonObject {
+            // v26 poison fix: serverless lane DNS via dns-out, not plain UDP/53
+            val dnsRule = if (app.blocked) emptyList() else listOf(buildJsonObject {
                 put("type", "field")
                 putJsonArray("inboundTag") { add(app.tag) }
                 put("port", "53")
