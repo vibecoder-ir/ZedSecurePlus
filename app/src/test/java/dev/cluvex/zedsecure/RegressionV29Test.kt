@@ -123,7 +123,9 @@ class RegressionV29Test {
                 PerAppFront.laneDnsTag("yt")
         }
         assertEquals("1.1.1.1", laneDns["server"]!!.jsonPrimitive.content)
-        assertEquals("udp", laneDns["type"]!!.jsonPrimitive.content)
+        // v30: TCP under every main, not just MHR (see
+        // RegressionV30Test); v29 asserted UDP here.
+        assertEquals("tcp", laneDns["type"]!!.jsonPrimitive.content)
         // Default route keeps the main's own resolver (v28).
         assertTrue(servers.any {
             it["server"]?.jsonPrimitive?.contentOrNull == "8.8.8.8"

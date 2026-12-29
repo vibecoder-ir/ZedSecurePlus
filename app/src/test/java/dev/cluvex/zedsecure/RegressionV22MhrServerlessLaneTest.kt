@@ -202,9 +202,14 @@ class RegressionV22MhrServerlessLaneTest {
         val root = parse(frontJson)
         val servers = root["dns"]!!.jsonObject["servers"]!!.jsonArray
             .map { it.jsonObject }
+        // v30: lane DNS servers are TCP (Serverless lanes),
+        // the default-route server stays UDP; all at 1.1.1.1.
         assertTrue(servers.all {
-            it["type"]?.jsonPrimitive?.contentOrNull == "udp" &&
-                it["server"]?.jsonPrimitive?.contentOrNull == "1.1.1.1"
+            it["server"]?.jsonPrimitive?.contentOrNull == "1.1.1.1" &&
+                it["type"]?.jsonPrimitive?.contentOrNull ==
+                    if ((it["tag"]?.jsonPrimitive?.contentOrNull ?: "")
+                        .startsWith(PerAppFront.LANE_DNS_PREFIX)
+                    ) "tcp" else "udp"
         })
         // Package rules route to the lane Xray ports (injected
         // inbounds), never to a lane engine port.

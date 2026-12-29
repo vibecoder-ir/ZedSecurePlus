@@ -248,16 +248,20 @@ object PerAppFront {
                             // (a MITM main passes its own resolver in
                             // [dnsServers] for the default route) —
                             // its names resolve at 1.1.1.1 through
-                            // the lane itself. Under an MHR main the
-                            // query is TCP: UDP/53 through the
-                            // TCP-only Serverless freedom outbound
-                            // leaves direct and gets poisoned, which
-                            // is why YouTube (many googlevideo
-                            // names) died while other apps loaded.
-                            // Every other lane/main: unchanged UDP.
+                            // the lane itself. v30: the query is
+                            // ALWAYS TCP for a Serverless lane,
+                            // under every main (not just MHR):
+                            // UDP/53 through the TCP-only
+                            // Serverless freedom outbound leaves
+                            // direct and gets poisoned (A54 v29
+                            // log: youtubei/ytimg/s.youtube ->
+                            // 10.10.34.36, googlevideo real),
+                            // which is why peered YouTube died
+                            // while the non-peer site loaded.
+                            // Every other lane: unchanged UDP.
                             put(
                                 "type",
-                                if (lane.serverless && mhr != null) "tcp" else "udp",
+                                if (lane.serverless) "tcp" else "udp",
                             )
                             put("tag", laneDnsTag(lane.profileId))
                             put(
@@ -510,7 +514,12 @@ object PerAppFront {
             dns?.let { putAll(it) }
             put("servers", JsonArray(dnsServers + lanes.map { lane ->
                 buildJsonObject {
-                    put("type", "udp")
+                    // v30: Serverless lane DNS is TCP under
+                    // every main, sing-box included — UDP/53
+                    // through its TCP-only freedom outbound
+                    // leaves direct and gets poisoned (see
+                    // build). Other lanes: unchanged UDP.
+                    put("type", if (lane.serverless) "tcp" else "udp")
                     put("tag", laneDnsTag(lane.profileId))
                     // v29: Serverless lane resolves at 1.1.1.1
                     // through its lane, never at the main

@@ -75,7 +75,9 @@ class RegressionV24Test {
             val server = servers.first {
                 it["tag"]!!.jsonPrimitive.content == PerAppFront.laneDnsTag(lane.profileId)
             }
-            assertEquals("udp", server["type"]!!.jsonPrimitive.content)
+            // v30: Serverless lane DNS is TCP (UDP/53 left
+            // direct and was poisoned); v24 asserted UDP.
+            assertEquals("tcp", server["type"]!!.jsonPrimitive.content)
             assertEquals(lane.outboundTag, server["detour"]!!.jsonPrimitive.content)
         }
         val dnsRules = dns["rules"]!!.jsonArray.map { it.jsonObject }
