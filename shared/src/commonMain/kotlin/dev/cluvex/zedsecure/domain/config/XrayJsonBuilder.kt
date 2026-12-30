@@ -2551,7 +2551,7 @@ object XrayJsonBuilder {
                         // configs get normal Cloudflare DoH forced.
                         val baseDns = if (serverless) stripAdultHostPins(v)
                         else forceCloudflareDns(v as? JsonObject, dnsTag, options)
-                        put("dns", withLaneDnsModuleServers(baseDns, options))
+                        put("dns", (baseDns as? JsonObject)?.let { withLaneDnsModuleServers(it, options) } ?: baseDns)
                     }
                     "fakedns" -> if (!forSpeedtest) put(k, v)
                     "policy" -> if (!forSpeedtest) put("policy", withStatsPolicy(v as? JsonObject))
