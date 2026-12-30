@@ -50,6 +50,7 @@ class RegressionV32Test {
                       "sniffing":{"enabled":true,"destOverride":["fakedns","tls"],"routeOnly":true}}],
          "dns":{"hosts":{"dns.redirect":["2606:4700:4408::ac40:9bd1","188.114.99.0"]},
                 "servers":[
+                  {"address":"fakedns","domains":["geosite:youtube","domain:googlevideo.com"]},
                   {"tag":"no-filter-dns","address":"h2c+one://cloudflare-dns.com/dns-query","finalQuery":true},
                   {"tag":"domestic-dns","address":"localhost","domains":["domain:ir"]}],
                 "queryStrategy":"UseSystem"},
@@ -119,13 +120,9 @@ class RegressionV32Test {
                 PerAppFront.laneDnsTag(id)
         }
         val yt = laneDns("yt")
-        assertEquals("https", yt["type"]!!.jsonPrimitive.content)
-        assertEquals("188.114.99.0", yt["server"]!!.jsonPrimitive.content)
-        assertEquals(
-            "cloudflare-dns.com",
-            yt["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content,
-        )
-        assertEquals("app-yt", yt["detour"]!!.jsonPrimitive.content)
+        // v33: FakeIP front, no DNS dial (v32 DoH EOF'd slow).
+        assertEquals("fakeip", yt["type"]!!.jsonPrimitive.content)
+        assertEquals("198.18.0.0/15", yt["inet4_range"]!!.jsonPrimitive.content)
         // No plain lane DNS and no 1.1.1.1 DoH pin for the lane.
         assertFalse(servers.any {
             it["tag"]?.jsonPrimitive?.contentOrNull ==
@@ -184,8 +181,9 @@ class RegressionV32Test {
             "block",
             rules.first()["outboundTag"]!!.jsonPrimitive.content,
         )
+        // v33: dns-module server tag -> repack clone.
         val repackRuleIdx = rules.indexOfFirst {
-            "app-in-yt" in inboundTags(it) &&
+            "out-profile_yt-dnsmod" in inboundTags(it) &&
                 it["outboundTag"]?.jsonPrimitive?.contentOrNull ==
                 "out-profile_yt-dns"
         }
@@ -195,12 +193,18 @@ class RegressionV32Test {
                 "out-profile_yt" && it["port"] == null
         }
         assertTrue(repackRuleIdx >= 0 && genericIdx > repackRuleIdx)
-        val repackRule = rules[repackRuleIdx]
-        assertEquals("443", repackRule["port"]!!.jsonPrimitive.content)
+        // Cloned dns-module server present with fakedns domains.
+        val dnsServers = root["dns"]!!.jsonObject["servers"]!!.jsonArray
+            .mapNotNull { (it as? JsonObject) }
+        val dnsmod = dnsServers.first {
+            it["tag"]?.jsonPrimitive?.contentOrNull == "out-profile_yt-dnsmod"
+        }
         assertEquals(
-            listOf("188.114.99.0"),
-            repackRule["ip"]!!.jsonArray.map { it.jsonPrimitive.content },
+            "h2c+one://cloudflare-dns.com/dns-query",
+            dnsmod["address"]!!.jsonPrimitive.content,
         )
+        assertTrue(dnsmod["domains"]!!.jsonArray
+            .map { it.jsonPrimitive.content }.contains("geosite:youtube"))
         // No port-53 hijack into the shared dns-module for the lane.
         assertFalse(rules.any {
             "app-in-yt" in inboundTags(it) &&
@@ -228,7 +232,7 @@ class RegressionV32Test {
             rules.first()["outboundTag"]!!.jsonPrimitive.content,
         )
         val repackRuleIdx = rules.indexOfFirst {
-            "app-in-yt" in inboundTags(it) &&
+            "out-profile_yt-dnsmod" in inboundTags(it) &&
                 it["outboundTag"]?.jsonPrimitive?.contentOrNull ==
                 "out-profile_yt-dns"
         }

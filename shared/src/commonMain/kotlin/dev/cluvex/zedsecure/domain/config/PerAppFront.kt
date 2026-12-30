@@ -239,17 +239,23 @@ object PerAppFront {
      */
     internal fun laneDnsServer(lane: Lane, plain: String): JsonObject =
         if (lane.pureServerless) {
+            // v33: FakeIP, no DNS dial at all. Plain lane DNS was
+            // poisoned (v29/v30), sing-box DoH through the lane
+            // died EOF at 1.1.1.1 (v31) and at the repack IP
+            // (v32, slow EOF: tls-repack-dns is a TLS-repack
+            // outbound, not a plain fragment freedom, so a
+            // sing-box DoH ClientHello inside it is garbage).
+            // The proven standalone config answers youtube
+            // domains from Xray fakedns and lets the dns-module
+            // repack chain resolve the DOMAIN. Mirror that:
+            // front returns FakeIP, sing-box reverse-maps the
+            // connection to its domain and dials the lane SOCKS
+            // by domain; Xray resolves via the cloned repack
+            // dns-module server (XrayJsonBuilder).
             buildJsonObject {
-                put("type", "https")
+                put("type", "fakeip")
                 put("tag", laneDnsTag(lane.profileId))
-                put("server", lane.dohIp ?: AdultBlock.CLOUDFLARE_DNS_IPS.first())
-                put("server_port", 443)
-                put("path", "/dns-query")
-                putJsonObject("tls") {
-                    put("enabled", true)
-                    put("server_name", lane.dohHost ?: AdultBlock.CLOUDFLARE_DOH_HOST)
-                }
-                put("detour", lane.outboundTag)
+                put("inet4_range", "198.18.0.0/15")
             }
         } else {
             buildJsonObject {

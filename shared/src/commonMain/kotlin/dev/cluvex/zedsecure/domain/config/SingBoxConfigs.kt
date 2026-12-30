@@ -405,7 +405,7 @@ object SingBoxConfigs {
                         // v31: pure Serverless lane DNS is https
                         // (DoH/443 through the lane); dropping it
                         // here would strand its package DNS rule.
-                        it.string("type") in setOf("udp", "tcp", "https", null)
+                        it.string("type") in setOf("udp", "tcp", "https", "fakeip", null)
                 }
             if (ipv6Rejected || laneDnsRules.isNotEmpty()) {
                 put("rules", buildJsonArray {

@@ -62,17 +62,8 @@ class RegressionV31Test {
             PerAppFront.build(lanes, defaultXrayPort = 10808, auth = null),
         )
         val yt = laneDns(front, "yt")
-        assertEquals("https", yt["type"]!!.jsonPrimitive.content)
-        assertEquals("8.8.8.8", yt["server"]!!.jsonPrimitive.content)
-        assertEquals(
-            "443",
-            yt["server_port"]!!.jsonPrimitive.content,
-        )
-        assertEquals(
-            "dns.google",
-            yt["tls"]!!.jsonObject["server_name"]!!.jsonPrimitive.content,
-        )
-        assertEquals("app-yt", yt["detour"]!!.jsonPrimitive.content)
+        assertEquals("fakeip", yt["type"]!!.jsonPrimitive.content)
+        assertEquals("198.18.0.0/15", yt["inet4_range"]!!.jsonPrimitive.content)
         // MITM lane unchanged (tcp), plain lane unchanged (udp).
         assertEquals("tcp", laneDns(front, "mitm")["type"]!!.jsonPrimitive.content)
         assertEquals("udp", laneDns(front, "p1")["type"]!!.jsonPrimitive.content)
@@ -84,8 +75,7 @@ class RegressionV31Test {
                 hijackDns = false,
             ),
         )
-        assertEquals("https", laneDns(guarded, "yt")["type"]!!.jsonPrimitive.content)
-        assertEquals("app-yt", laneDns(guarded, "yt")["detour"]!!.jsonPrimitive.content)
+        assertEquals("fakeip", laneDns(guarded, "yt")["type"]!!.jsonPrimitive.content)
     }
 
     @Test fun mergeIntoSingBoxMainPureServerlessLaneDnsIsDoh() {
@@ -99,7 +89,7 @@ class RegressionV31Test {
         val merged = parse(
             PerAppFront.mergeIntoSingBoxMain(main, lanes, auth = null),
         )
-        assertEquals("https", laneDns(merged, "yt")["type"]!!.jsonPrimitive.content)
+        assertEquals("fakeip", laneDns(merged, "yt")["type"]!!.jsonPrimitive.content)
         assertEquals("tcp", laneDns(merged, "mitm")["type"]!!.jsonPrimitive.content)
         assertEquals("udp", laneDns(merged, "p1")["type"]!!.jsonPrimitive.content)
     }

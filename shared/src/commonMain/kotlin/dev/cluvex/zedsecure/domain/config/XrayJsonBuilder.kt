@@ -791,6 +791,52 @@ object XrayJsonBuilder {
         }
     }
 
+    /** Tag of a pure Serverless lane's cloned dns-module server. */
+    internal fun laneDnsModuleTag(laneTag: String): String = "$laneTag-dnsmod"
+
+    /**
+     * v33: cloned dns-module server for a pure Serverless lane.
+     * The front answers lane packages with FakeIP and dials the
+     * lane by domain; resolution must then happen exactly like
+     * Serverless-as-main / the A54-proven standalone config:
+     * the raw config's h2c+one DoH server (tag no-filter-dns),
+     * scoped to the domains its fakedns server claims, routed
+     * to the cloned tls-repack-dns outbound. Returns the server
+     * object, or null without a repack chain.
+     */
+    internal fun serverlessLaneDnsModuleServer(rawJson: String, laneTag: String): JsonObject? {
+        if (!CustomConfig.isServerless(rawJson)) return null
+        val repack = CustomConfig.serverlessDnsRepack(rawJson) ?: return null
+        val root = leanJson.parseToJsonElement(Jsonc.strip(rawJson)) as? JsonObject
+            ?: return null
+        val servers = ((root["dns"] as? JsonObject)?.get("servers") as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }.orEmpty()
+        fun str(o: JsonObject, k: String) = (o[k] as? JsonPrimitive)?.content
+        val doh = servers.firstOrNull { str(it, "address")?.contains(repack.host) == true }
+            ?: return null
+        val domains = servers.firstOrNull { str(it, "address") == "fakedns" }
+            ?.let { (it["domains"] as? JsonArray)?.mapNotNull { d -> (d as? JsonPrimitive)?.content } }
+            .orEmpty()
+        return buildJsonObject {
+            put("tag", laneDnsModuleTag(laneTag))
+            put("address", str(doh, "address")!!)
+            if (domains.isNotEmpty()) putJsonArray("domains") { domains.forEach { add(it) } }
+            put("skipFallback", true)
+            put("finalQuery", true)
+        }
+    }
+
+    /** Routing rule: lane dns-module server -> cloned repack outbound. */
+    internal fun serverlessLaneDnsModuleRule(laneTag: String, rawJson: String?): JsonObject? {
+        if (rawJson == null) return null
+        serverlessLaneDnsModuleServer(rawJson, laneTag) ?: return null
+        return buildJsonObject {
+            put("type", "field")
+            putJsonArray("inboundTag") { add(laneDnsModuleTag(laneTag)) }
+            put("outboundTag", laneDnsOutboundTag(laneTag))
+        }
+    }
+
     /** Outbounds for a per-app lane from a raw-JSON profile (Serverless or custom). */
     internal fun liftLaneOutbounds(rawJson: String, tag: String): List<JsonObject>? =
         if (CustomConfig.isMitmOrServerless(rawJson)) {
@@ -1299,8 +1345,7 @@ object XrayJsonBuilder {
                     // generic lane rule; all other lane flows keep
                     // the dialer outbound unchanged.
                     options.appInbounds.filterNot { it.blocked }.forEach { app ->
-                        serverlessLaneDnsRule(
-                            app.tag,
+                        serverlessLaneDnsModuleRule(
                             emittedTagFor(app.outboundTag),
                             options.customRuleOutbounds[app.outboundTag],
                         )?.let { add(it) }
@@ -1904,6 +1949,11 @@ object XrayJsonBuilder {
                 putJsonArray("domains") { add(ONION_DOMAIN) }
                 put("skipFallback", true)
             }
+            // v33: pure Serverless lane domains resolve through
+            // the cloned repack dns-module server (FakeIP front).
+            options.customRuleOutbounds.forEach { (ruleTag, raw) ->
+                serverlessLaneDnsModuleServer(raw, emittedTagFor(ruleTag))?.let { add(it) }
+            }
             add(doh)
             if (fakeDnsActive(options)) addJsonObject {
                 put("address", doh)
@@ -2108,6 +2158,26 @@ object XrayJsonBuilder {
         else -> element
     }
 
+    /** v33: merge pure Serverless lane dns-module servers into a dns block. */
+    private fun withLaneDnsModuleServers(dns: JsonObject, options: BuildOptions): JsonObject {
+        val laneServers = options.appInbounds.filterNot { it.blocked }.mapNotNull { app ->
+            options.customRuleOutbounds[app.outboundTag]?.let { raw ->
+                serverlessLaneDnsModuleServer(raw, emittedTagFor(app.outboundTag))
+            }
+        }
+        if (laneServers.isEmpty()) return dns
+        val existing = (dns["servers"] as? JsonArray).orEmpty()
+        val tags = laneServers.mapNotNull { (it["tag"] as? JsonPrimitive)?.content }.toSet()
+        return JsonObject(buildMap<String, JsonElement> {
+            putAll(dns)
+            put("servers", JsonArray(
+                laneServers + existing.filter {
+                    ((it as? JsonObject)?.get("tag") as? JsonPrimitive)?.content !in tags
+                },
+            ))
+        })
+    }
+
     fun normalizeRawJson(
         rawJson: String,
         socksPort: Int = LocalProxy.SOCKS_PORT,
@@ -2280,8 +2350,7 @@ object XrayJsonBuilder {
             // v32: pure Serverless lane DoH dial -> cloned
             // tls-repack-dns outbound (assemble parity), ahead of
             // the generic lane rule.
-            val repackRule = if (app.blocked) null else serverlessLaneDnsRule(
-                app.tag,
+            val repackRule = if (app.blocked) null else serverlessLaneDnsModuleRule(
                 emittedTagFor(app.outboundTag),
                 options.customRuleOutbounds[app.outboundTag],
             )
@@ -2480,8 +2549,9 @@ object XrayJsonBuilder {
                         // are stripped (a cloudflare-dns.com pin is
                         // its own bootstrap and stays). Other raw
                         // configs get normal Cloudflare DoH forced.
-                        if (serverless) put("dns", stripAdultHostPins(v))
-                        else put("dns", forceCloudflareDns(v as? JsonObject, dnsTag, options))
+                        val baseDns = if (serverless) stripAdultHostPins(v)
+                        else forceCloudflareDns(v as? JsonObject, dnsTag, options)
+                        put("dns", withLaneDnsModuleServers(baseDns, options))
                     }
                     "fakedns" -> if (!forSpeedtest) put(k, v)
                     "policy" -> if (!forSpeedtest) put("policy", withStatsPolicy(v as? JsonObject))
@@ -2528,7 +2598,8 @@ object XrayJsonBuilder {
                 // Cloudflare resolver. Serverless/MITM gets no dns
                 // block injected at all (upstream-verbatim; nothing
                 // hijacks port 53 into a module any more).
-                put("dns", forceCloudflareDns(null, dnsTag, options))
+                put("dns", withLaneDnsModuleServers(
+                    forceCloudflareDns(null, dnsTag, options), options))
             }
             if (root["outbounds"] == null) putJsonArray("outbounds") {
                 if (!forSpeedtest) add(buildJsonObject {

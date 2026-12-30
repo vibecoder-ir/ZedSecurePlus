@@ -473,13 +473,10 @@ class StartPlanner(context: Context) {
             )
         }
         for (id in pureServerlessLaneIds) {
-            // v32: doh=<host>@<dial IP> — the IP must be the
-            // config's repack redirect IP, never 1.1.1.1 (EOF).
-            val doh = dohByLaneId[id]
+            // v33: lane DNS is FakeIP; domain resolved by the
+            // Xray dns-module repack chain, no front DNS dial.
             LogBus.append(
-                "I/PerAppDns: stage=serverless-lane doh=" +
-                    (doh?.first ?: "cloudflare-dns.com") +
-                    "@" + (doh?.second ?: "1.1.1.1") + " lane=$id",
+                "I/PerAppDns: stage=serverless-lane fakeip=198.18.0.0/15 lane=$id",
             )
         }
         if (rawInjectedLaneIds.isNotEmpty()) {
