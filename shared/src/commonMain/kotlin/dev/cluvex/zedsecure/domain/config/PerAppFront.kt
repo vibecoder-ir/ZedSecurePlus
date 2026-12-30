@@ -300,6 +300,9 @@ object PerAppFront {
     ): String {
         val root = buildJsonObject {
             putJsonObject("log") { put("level", "info") }
+            // v36: persist fakeip records across front restarts
+            // (v35 log: missing fakeip record after restart).
+            putJsonObject("experimental") { putJsonObject("cache_file") { put("enabled", true); put("store_fakeip", true) } }
             putJsonObject("dns") {
                 // The TUN stack intercepts app DNS and this module
                 // answers it (see header): plain UDP DNS only, NOT
@@ -570,6 +573,7 @@ object PerAppFront {
         })
         val merged = JsonObject(buildMap<String, JsonElement> {
             putAll(root)
+            if (root["experimental"] == null) put("experimental", buildJsonObject { putJsonObject("cache_file") { put("enabled", true); put("store_fakeip", true) } })
             put("dns", mergedDns)
             put(
                 "outbounds",

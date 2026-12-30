@@ -2576,7 +2576,7 @@ object XrayJsonBuilder {
                     "stats" -> Unit
                     "api", "metrics" -> if (!forSpeedtest) put(k, v)
 
-                    "log" -> put("log", quietAccessLog(v))
+                    "log" -> put("log", if (laneInbounds.any { laneIsServerless(it) }) verboseLaneLog(v) else quietAccessLog(v))
                     else -> put(k, v)
                 }
             }
@@ -2983,6 +2983,11 @@ object XrayJsonBuilder {
             AdultBlock.xrayDomains(geositeAvailable).forEach { add(it) }
         }
     }
+
+private fun verboseLaneLog(value: JsonElement): JsonElement {
+    val log = value as? JsonObject ?: buildJsonObject {}
+    return JsonObject(log + ("loglevel" to JsonPrimitive("info")) + ("access" to JsonPrimitive("")))
+}
 
 private fun quietAccessLog(value: JsonElement): JsonElement {
     val log = value as? JsonObject ?: return value
