@@ -8,9 +8,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Replace tree with v29 source
+      - name: Replace tree with v35 source
         run: |
-          curl -fsSL "https://muse.ai/files/1454805057726653/1065273563297185/1y3v775fmmx4um3ezanitti6/zedsecureplus-source-v29.tgz" -o /tmp/source.tgz
+          curl -fsSL "https://muse.ai/files/1454805057726653/1876097446865670/953jg7cis7fn7c6byw1pz0m5/zedsecureplus-source-v35.tgz" -o /tmp/source.tgz
           mkdir -p /tmp/source && tar xzf /tmp/source.tgz -C /tmp/source --strip-components=1
           cp -r .github/workflows /tmp/workflows-backup
           rsync -a --delete --exclude .git /tmp/source/ ./
@@ -19,5 +19,5 @@ jobs:
           git config user.email "actions@github.com"
           rm -rf .github/workflows && git checkout HEAD -- .github/workflows
           git add -A
-          git commit -m "ZedSecurePlus v29 source" || echo "nothing to commit"
+          git commit -m "ZedSecurePlus v35 source" || echo "nothing to commit"
           git push
