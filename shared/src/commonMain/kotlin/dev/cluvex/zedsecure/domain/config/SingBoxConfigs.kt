@@ -359,7 +359,16 @@ object SingBoxConfigs {
         val detour = (oldServers.firstOrNull { it.string("tag") == finalTag }
             ?: oldServers.firstOrNull { !it.string("detour").isNullOrBlank() })
             ?.string("detour")?.takeIf { it.isNotBlank() && it != "direct" && it != "block" }
-        val fakeIpServers = oldServers.filter { it.string("type") == "fakeip" }
+        // v34: a pure Serverless lane's FakeIP server carries the
+        // dns-lane- tag and is already kept via laneDnsServers
+        // below; collecting it here too appended it twice and
+        // sing-box refused the front (duplicate DNS server tag,
+        // A54 v33 log, every main+peer combo).
+        val fakeIpServers = oldServers.filter {
+            it.string("type") == "fakeip" &&
+                !(it.string("tag") ?: "")
+                    .startsWith(PerAppFront.LANE_DNS_PREFIX)
+        }
         // IPv6-off configs carry an ip_version=6 reject rule. App DNS
         // is hijacked into this resolver, so without suppression the
         // resolver answer hands back real AAAA and browsers dial v6
@@ -446,9 +455,12 @@ object SingBoxConfigs {
             put(
                 "servers",
                 JsonArray(
-                    (if (hijackDns) cloudflareDnsServers(detour)
+                    ((if (hijackDns) cloudflareDnsServers(detour)
                     else plainDnsServers(detour, ownPlainDns) + laneDnsServers) +
-                        fakeIpServers,
+                        fakeIpServers)
+                        // sing-box rejects duplicate DNS tags outright;
+                        // first occurrence wins, never two of a tag.
+                        .distinctBy { it.string("tag") },
                 ),
             )
             put("final", JsonPrimitive(AdultBlock.SINGBOX_DNS_TAG))
