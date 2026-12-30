@@ -36,7 +36,7 @@ class RegressionV34Test {
             .map { it.jsonObject }
             .filter {
                 it["tag"]?.jsonPrimitive?.contentOrNull ==
-                    PerAppFront.laneDnsTag("yt")
+                    PerAppFront.FAKEIP_DNS_TAG
             }
         assertEquals(1, yt.size)
         assertEquals("fakeip", yt.single()["type"]!!.jsonPrimitive.content)

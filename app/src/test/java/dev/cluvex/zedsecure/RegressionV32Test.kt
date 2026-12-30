@@ -117,7 +117,8 @@ class RegressionV32Test {
             .map { it.jsonObject }
         fun laneDns(id: String) = servers.first {
             it["tag"]?.jsonPrimitive?.contentOrNull ==
-                PerAppFront.laneDnsTag(id)
+                if (id == "yt") PerAppFront.FAKEIP_DNS_TAG
+                else PerAppFront.laneDnsTag(id)
         }
         val yt = laneDns("yt")
         // v33: FakeIP front, no DNS dial (v32 DoH EOF'd slow).

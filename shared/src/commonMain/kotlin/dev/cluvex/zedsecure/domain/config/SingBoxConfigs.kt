@@ -460,7 +460,18 @@ object SingBoxConfigs {
                         fakeIpServers)
                         // sing-box rejects duplicate DNS tags outright;
                         // first occurrence wins, never two of a tag.
-                        .distinctBy { it.string("tag") },
+                        .distinctBy { it.string("tag") }
+                        // v35: sing-box also allows ONE fakeip server
+                        // total; lane fakeip (earlier) wins over a
+                        // main-config fakeip appended after it.
+                        .let { servers ->
+                            var fakeipSeen = false
+                            servers.filter {
+                                if (it.string("type") != "fakeip") true
+                                else if (fakeipSeen) false
+                                else { fakeipSeen = true; true }
+                            }
+                        },
                 ),
             )
             put("final", JsonPrimitive(AdultBlock.SINGBOX_DNS_TAG))

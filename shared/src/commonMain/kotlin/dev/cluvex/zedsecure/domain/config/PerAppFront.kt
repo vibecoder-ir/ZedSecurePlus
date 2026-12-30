@@ -100,6 +100,22 @@ object PerAppFront {
 
     fun laneDnsTag(profileId: String): String = LANE_DNS_PREFIX + profileId
 
+    /** v35: sing-box supports ONE fakeip DNS server total
+     *  (A54 v34: YouTube+Instagram both Serverless peers ->
+     *  "multiple fakeip server are not supported", front
+     *  failed). All pure Serverless lanes share this server;
+     *  each lane's package rule routes to it, and the lane
+     *  outbound still separates traffic by package. */
+    const val FAKEIP_DNS_TAG = LANE_DNS_PREFIX + "fakeip"
+
+    fun laneDnsServerTag(lane: Lane): String =
+        if (lane.pureServerless) FAKEIP_DNS_TAG else laneDnsTag(lane.profileId)
+
+    /** Lane DNS servers, shared fakeip emitted exactly once. */
+    internal fun laneDnsServers(lanes: List<Lane>, plain: String): List<JsonObject> =
+        lanes.map { laneDnsServer(it, plain) }
+            .distinctBy { (it["tag"] as? JsonPrimitive)?.content }
+
     /**
      * Lane inbound ports live in 24100..25099: clear of every
      * [LocalPorts] slot (<=10961) and below the ephemeral range, so a
@@ -254,7 +270,7 @@ object PerAppFront {
             // dns-module server (XrayJsonBuilder).
             buildJsonObject {
                 put("type", "fakeip")
-                put("tag", laneDnsTag(lane.profileId))
+                put("tag", FAKEIP_DNS_TAG)
                 put("inet4_range", "198.18.0.0/15")
             }
         } else {
@@ -302,7 +318,7 @@ object PerAppFront {
                     val plain = dnsServers.map { it.trim() }
                         .firstOrNull { it.isNotEmpty() }
                         ?: AdultBlock.CLOUDFLARE_DNS_IPS.first()
-                    lanes.forEach { lane -> add(laneDnsServer(lane, plain)) }
+                    laneDnsServers(lanes, plain).forEach { add(it) }
                 }
                 if (lanes.isNotEmpty()) putJsonArray("rules") {
                     lanes.forEach { lane ->
@@ -311,7 +327,7 @@ object PerAppFront {
                                 lane.packages.forEach { add(it) }
                             }
                             put("action", "route")
-                            put("server", laneDnsTag(lane.profileId))
+                            put("server", laneDnsServerTag(lane))
                         }
                     }
                 }
@@ -542,12 +558,12 @@ object PerAppFront {
             }
         val mergedDns = JsonObject(buildMap<String, JsonElement> {
             dns?.let { putAll(it) }
-            put("servers", JsonArray(dnsServers + lanes.map { laneDnsServer(it, plainDns) }))
+            put("servers", JsonArray(dnsServers + laneDnsServers(lanes, plainDns)))
             put("rules", JsonArray(dnsRules + lanes.map { lane ->
                 buildJsonObject {
                     putJsonArray("package_name") { lane.packages.forEach { add(it) } }
                     put("action", "route")
-                    put("server", laneDnsTag(lane.profileId))
+                    put("server", laneDnsServerTag(lane))
                 }
             }))
             if (serverlessLane) put("strategy", JsonPrimitive("ipv4_only"))

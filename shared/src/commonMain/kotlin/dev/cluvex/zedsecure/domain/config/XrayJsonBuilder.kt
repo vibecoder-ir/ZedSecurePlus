@@ -820,6 +820,8 @@ object XrayJsonBuilder {
         return buildJsonObject {
             put("tag", laneDnsModuleTag(laneTag))
             put("address", str(doh, "address")!!)
+            // v35: keep upstream timeout (12000) verbatim.
+            doh["timeoutMs"]?.let { put("timeoutMs", it) }
             if (domains.isNotEmpty()) putJsonArray("domains") { domains.forEach { add(it) } }
             put("skipFallback", true)
             put("finalQuery", true)
@@ -2168,8 +2170,23 @@ object XrayJsonBuilder {
         if (laneServers.isEmpty()) return dns
         val existing = (dns["servers"] as? JsonArray).orEmpty()
         val tags = laneServers.mapNotNull { (it["tag"] as? JsonPrimitive)?.content }.toSet()
+        // v35 (A54 v34 rcode:2): assemble/forceCloudflareDns pin
+        // cloudflare-dns.com -> 1.1.1.1/1.0.0.1 in dns.hosts. The
+        // cloned h2c+one dns-module dial then targets that exact
+        // well-known IP pair the filter kills (v31 EOF), instead
+        // of the proven config where the hostname is unpinned and
+        // tls-repack-dns redirects to its clean IP. Repin the
+        // resolver host to the lane repack redirect IP so the
+        // dial destination is the clean IP from the start.
+        val repackIp = options.customRuleOutbounds.values
+            .firstNotNullOfOrNull { CustomConfig.serverlessDnsRepack(it)?.ip }
+        val hosts = (dns["hosts"] as? JsonObject).orEmpty()
         return JsonObject(buildMap<String, JsonElement> {
             putAll(dns)
+            if (repackIp != null) put("hosts", JsonObject(buildMap<String, JsonElement> {
+                putAll(hosts)
+                put(AdultBlock.CLOUDFLARE_DOH_HOST, JsonArray(listOf(JsonPrimitive(repackIp))))
+            }))
             put("servers", JsonArray(
                 laneServers + existing.filter {
                     ((it as? JsonObject)?.get("tag") as? JsonPrimitive)?.content !in tags
@@ -2551,7 +2568,7 @@ object XrayJsonBuilder {
                         // configs get normal Cloudflare DoH forced.
                         val baseDns = if (serverless) stripAdultHostPins(v)
                         else forceCloudflareDns(v as? JsonObject, dnsTag, options)
-                        put("dns", (baseDns as? JsonObject)?.let { withLaneDnsModuleServers(it, options) } ?: baseDns)
+                        put("dns", withLaneDnsModuleServers(baseDns, options))
                     }
                     "fakedns" -> if (!forSpeedtest) put(k, v)
                     "policy" -> if (!forSpeedtest) put("policy", withStatsPolicy(v as? JsonObject))
