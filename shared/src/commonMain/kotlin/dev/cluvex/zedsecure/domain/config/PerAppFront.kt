@@ -225,13 +225,17 @@ object PerAppFront {
      * Plain DNS to 1.1.1.1:53 (UDP in v29, TCP in v30) has no
      * ClientHello, leaves direct from Iran and is selectively
      * poisoned (A54 v30 log: youtubei/redirector -> 10.10.34.36
-     * TTL418, suggestqueries real). Serverless-as-main works
-     * because its own dns-module dials DoH on :443, the one
-     * flow the mask protects. So a pure Serverless lane gets
-     * an https DNS server detouring through its lane, using
-     * the raw config's own DoH resolver when known (proven on
-     * that egress), else Cloudflare. MITM lanes keep the v30
-     * tcp server byte-identical; other lanes keep udp/plain.
+     * TTL418, suggestqueries real). v31 dialed DoH to the
+     * resolver's well-known IP (1.1.1.1:443, SNI
+     * cloudflare-dns.com) through the lane dialer and died EOF
+     * every exchange (A54 v31 log): Serverless-as-main never
+     * dials that pair — its dns-module DoH (h2c+one://) is
+     * routed to tls-repack-dns, which fragments the ClientHello
+     * and redirects to a clean Cloudflare IP from dns.hosts.
+     * v32 replicates that: [Lane.dohIp] is the repack redirect
+     * IP and XrayJsonBuilder clones the repack outbound beside
+     * the lane, claiming only this dial. MITM lanes keep the
+     * v30 tcp server byte-identical; other lanes keep udp/plain.
      */
     internal fun laneDnsServer(lane: Lane, plain: String): JsonObject =
         if (lane.pureServerless) {

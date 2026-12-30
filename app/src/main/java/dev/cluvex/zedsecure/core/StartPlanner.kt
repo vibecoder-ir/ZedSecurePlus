@@ -473,9 +473,13 @@ class StartPlanner(context: Context) {
             )
         }
         for (id in pureServerlessLaneIds) {
+            // v32: doh=<host>@<dial IP> — the IP must be the
+            // config's repack redirect IP, never 1.1.1.1 (EOF).
+            val doh = dohByLaneId[id]
             LogBus.append(
                 "I/PerAppDns: stage=serverless-lane doh=" +
-                    (dohByLaneId[id]?.first ?: "cloudflare-dns.com") + " lane=$id",
+                    (doh?.first ?: "cloudflare-dns.com") +
+                    "@" + (doh?.second ?: "1.1.1.1") + " lane=$id",
             )
         }
         if (rawInjectedLaneIds.isNotEmpty()) {

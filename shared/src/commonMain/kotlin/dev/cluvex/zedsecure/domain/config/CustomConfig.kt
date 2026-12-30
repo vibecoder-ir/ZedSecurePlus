@@ -127,16 +127,94 @@ object CustomConfig {
         "dns.sb" to "45.11.45.11",
     )
 
+    /** The Serverless config's own DNS repack chain (v32):
+     *  [host] = DoH resolver hostname (SNI), [ip] = the clean
+     *  redirect IPv4 from dns.hosts, [outboundTag] = the raw
+     *  outbound (tls-repack-dns) whose finalmask fragments the
+     *  DoH ClientHello and redirects the dial to [ip]. */
+    data class DnsRepack(val host: String, val ip: String, val outboundTag: String)
+
     /**
-     * First DoH resolver in a raw config's own dns.servers, as
-     * (host, pinned IP), or null. v31: a pure Serverless lane's
-     * DNS rides DoH/443 through the lane (the flow its finalmask
-     * protects); the config's own resolver is proven on that
-     * egress in main mode, so prefer it over a hardcoded one.
-     * Unknown hosts return null (caller falls back) rather than
-     * needing a plaintext lookup to bootstrap.
+     * Extract the raw Serverless config's DNS repack chain, or
+     * null when the config has none. This is how Serverless-as-
+     * main actually resolves (patterniha shape, A54-proven):
+     * dns.servers carries e.g. h2c+one://cloudflare-dns.com with
+     * a tag, a routing rule sends that dns-module tag to the
+     * tls-repack-dns outbound, and that outbound's
+     * settings.redirect + dns.hosts pin the dial to a clean
+     * Cloudflare IPv4 (188.114.99.0) while its finalmask
+     * fragments the ClientHello. A lane that dials the resolver
+     * at its well-known IP (1.1.1.1:443, v31) with an
+     * unfragmented ClientHello dies EOF — the SNI/IP pair is
+     * exactly what the filter kills.
+     */
+    fun serverlessDnsRepack(rawJson: String): DnsRepack? {
+        val obj = runCatching {
+            json.parseToJsonElement(Jsonc.strip(rawJson))
+        }.getOrNull() as? JsonObject ?: return null
+        val dns = obj["dns"] as? JsonObject ?: return null
+        val servers = (dns["servers"] as? JsonArray).orEmpty()
+        val rules = ((obj["routing"] as? JsonObject)?.get("rules") as? JsonArray).orEmpty()
+        val outbounds = (obj["outbounds"] as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }.orEmpty()
+        fun str(o: JsonObject, k: String): String? =
+            runCatching { o[k]?.jsonPrimitive?.content }.getOrNull()
+        for (entry in servers) {
+            val server = entry as? JsonObject ?: continue
+            val address = str(server, "address") ?: continue
+            val serverTag = str(server, "tag")?.takeIf { it.isNotBlank() } ?: continue
+            // h2c+one://host/path, https://host/path, quic://host…
+            val host = address.substringAfter("://", "")
+                .substringBefore('/').substringBefore(':').trim().lowercase()
+            if (host.isEmpty() || '.' !in host) continue
+            val outboundTag = rules.mapNotNull { it as? JsonObject }
+                .firstOrNull { rule ->
+                    val tags = when (val v = rule["inboundTag"]) {
+                        is JsonArray -> v.mapNotNull {
+                            runCatching { it.jsonPrimitive.content }.getOrNull()
+                        }
+                        else -> listOfNotNull(
+                            runCatching { v?.jsonPrimitive?.content }.getOrNull(),
+                        )
+                    }
+                    serverTag in tags
+                }?.let { str(it, "outboundTag") } ?: continue
+            val outbound = outbounds.firstOrNull { str(it, "tag") == outboundTag }
+                ?: continue
+            if (str(outbound, "protocol")?.lowercase() !in
+                setOf("freedom", "direct")
+            ) continue
+            val redirect = (outbound["settings"] as? JsonObject)
+                ?.let { str(it, "redirect") } ?: continue
+            val redirectHost = redirect.substringBefore(':').trim()
+            val hosts = dns["hosts"] as? JsonObject
+            val pinned = when (val v = hosts?.get(redirectHost)) {
+                is JsonArray -> v.mapNotNull {
+                    runCatching { it.jsonPrimitive.content }.getOrNull()
+                }
+                else -> listOfNotNull(
+                    runCatching { v?.jsonPrimitive?.content }.getOrNull(),
+                )
+            }
+            val ip = pinned.firstOrNull { candidate ->
+                candidate.count { it == '.' } == 3 &&
+                    candidate.all { it.isDigit() || it == '.' }
+            } ?: continue
+            return DnsRepack(host, ip, outboundTag)
+        }
+        return null
+    }
+
+    /**
+     * DoH resolver for a pure Serverless lane, as (host, dial IP).
+     * v32: prefer the config's own repack chain (host + clean
+     * redirect IP — the A54-proven main-mode path); the v31
+     * well-known-IP pin (cloudflare-dns.com -> 1.1.1.1) died EOF
+     * through the lane. Plain https:// resolvers with a known IP
+     * remain the fallback for configs without a repack chain.
      */
     fun dohResolver(rawJson: String): Pair<String, String>? {
+        serverlessDnsRepack(rawJson)?.let { return it.host to it.ip }
         val obj = runCatching {
             json.parseToJsonElement(Jsonc.strip(rawJson))
         }.getOrNull() as? JsonObject ?: return null

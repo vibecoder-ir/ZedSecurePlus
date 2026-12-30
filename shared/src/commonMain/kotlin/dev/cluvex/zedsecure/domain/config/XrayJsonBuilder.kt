@@ -724,10 +724,86 @@ object XrayJsonBuilder {
         return liftWithDependencies(outbounds, chosen, tag)
     }
 
+    /** Tag of a pure Serverless lane's cloned DNS repack outbound. */
+    internal fun laneDnsOutboundTag(laneTag: String): String = "$laneTag-dns"
+
+    /**
+     * Clone of the raw Serverless config's tls-repack-dns outbound
+     * for a per-app lane (v32), or null when the config has no
+     * repack chain. Serverless-as-main resolves through this
+     * outbound: finalmask fragments the DoH ClientHello and
+     * settings.redirect pins the dial to a clean Cloudflare IPv4
+     * from dns.hosts. The lane previously lifted only the TLS
+     * dialer (merge-only, no fragment, no redirect), so the
+     * front's DoH dial to 1.1.1.1:443 with SNI cloudflare-dns.com
+     * died EOF (A54 v31 log). The clone keeps the finalmask and
+     * rewrites the redirect host to the literal pinned IP, so it
+     * needs no dns.hosts entry in the host config.
+     */
+    internal fun liftServerlessDnsOutbound(rawJson: String, tag: String): JsonObject? {
+        val repack = CustomConfig.serverlessDnsRepack(rawJson) ?: return null
+        val root = leanJson.parseToJsonElement(Jsonc.strip(rawJson)) as? JsonObject
+            ?: return null
+        val outbounds = (root["outbounds"] as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }.orEmpty()
+        val main = outbounds.firstOrNull {
+            (it["tag"] as? JsonPrimitive)?.content == repack.outboundTag
+        } ?: return null
+        val lifted = liftWithDependencies(outbounds, main, laneDnsOutboundTag(tag))
+        val first = lifted.firstOrNull() ?: return null
+        val rewritten = buildJsonObject {
+            first.forEach { (k, v) ->
+                if (k == "settings" && v is JsonObject) {
+                    put(k, buildJsonObject {
+                        v.forEach { (sk, sv) ->
+                            if (sk == "redirect") put(sk, "${repack.ip}:0")
+                            else put(sk, sv)
+                        }
+                    })
+                } else put(k, v)
+            }
+        }
+        return rewritten
+    }
+
+    /**
+     * Routing rule claiming a pure Serverless lane's DoH dial
+     * (lane inbound -> repack redirect IP:443) for the cloned
+     * repack outbound, ahead of the generic lane rule. Only that
+     * one destination is claimed; every other lane flow keeps
+     * the generic lane outbound exactly as before. Null when the
+     * lane profile has no repack chain (v31 behavior kept).
+     */
+    internal fun serverlessLaneDnsRule(
+        appTag: String,
+        laneTag: String,
+        rawJson: String?,
+    ): JsonObject? {
+        if (rawJson == null || !CustomConfig.isServerless(rawJson)) return null
+        val repack = CustomConfig.serverlessDnsRepack(rawJson) ?: return null
+        return buildJsonObject {
+            put("type", "field")
+            putJsonArray("inboundTag") { add(appTag) }
+            putJsonArray("ip") { add(repack.ip) }
+            put("port", "443")
+            put("network", "tcp")
+            put("outboundTag", laneDnsOutboundTag(laneTag))
+        }
+    }
+
     /** Outbounds for a per-app lane from a raw-JSON profile (Serverless or custom). */
     internal fun liftLaneOutbounds(rawJson: String, tag: String): List<JsonObject>? =
         if (CustomConfig.isMitmOrServerless(rawJson)) {
-            runCatching { liftServerlessDialer(rawJson, udp = false, tag = tag) }.getOrNull()
+            runCatching {
+                val dialer = liftServerlessDialer(rawJson, udp = false, tag = tag)
+                // Pure Serverless: also clone its DNS repack
+                // outbound beside the dialer (v32); MITM lanes
+                // keep their cloned shape and get no extra.
+                val dns = if (CustomConfig.isServerless(rawJson)) {
+                    runCatching { liftServerlessDnsOutbound(rawJson, tag) }.getOrNull()
+                } else null
+                dialer + listOfNotNull(dns)
+            }.getOrNull()
         } else {
             liftCustomOutbounds(rawJson, tag)
         }
@@ -1214,6 +1290,21 @@ object XrayJsonBuilder {
                                 put("port", "53"); put("outboundTag", TAG_DNS_OUT)
                             }
                         }
+                    // v32: a pure Serverless lane's DoH dial (front
+                    // https DNS detouring into this lane inbound,
+                    // destination = repack redirect IP:443) goes to
+                    // the cloned tls-repack-dns outbound — fragmented
+                    // ClientHello + clean-IP redirect, exactly the
+                    // Serverless-as-main DNS path. Ahead of the
+                    // generic lane rule; all other lane flows keep
+                    // the dialer outbound unchanged.
+                    options.appInbounds.filterNot { it.blocked }.forEach { app ->
+                        serverlessLaneDnsRule(
+                            app.tag,
+                            emittedTagFor(app.outboundTag),
+                            options.customRuleOutbounds[app.outboundTag],
+                        )?.let { add(it) }
+                    }
                     // Per-app lanes win over domain rules (explicit choice).
                     options.appInbounds.forEach { app ->
                         addJsonObject {
@@ -2186,7 +2277,15 @@ object XrayJsonBuilder {
                 put("port", "53")
                 put("outboundTag", dnsOutTag)
             })
-            mitmRules + dnsRule + buildJsonObject {
+            // v32: pure Serverless lane DoH dial -> cloned
+            // tls-repack-dns outbound (assemble parity), ahead of
+            // the generic lane rule.
+            val repackRule = if (app.blocked) null else serverlessLaneDnsRule(
+                app.tag,
+                emittedTagFor(app.outboundTag),
+                options.customRuleOutbounds[app.outboundTag],
+            )
+            mitmRules + dnsRule + listOfNotNull(repackRule) + buildJsonObject {
                 put("type", "field")
                 putJsonArray("inboundTag") { add(app.tag) }
                 put("outboundTag", emittedTagFor(app.outboundTag))
