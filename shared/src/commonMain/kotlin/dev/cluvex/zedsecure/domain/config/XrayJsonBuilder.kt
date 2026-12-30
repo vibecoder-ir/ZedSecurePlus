@@ -2566,9 +2566,10 @@ object XrayJsonBuilder {
                         // are stripped (a cloudflare-dns.com pin is
                         // its own bootstrap and stays). Other raw
                         // configs get normal Cloudflare DoH forced.
-                        val baseDns = if (serverless) stripAdultHostPins(v)
+                        val baseDns = if (serverless) stripAdultHostPins(v) as? JsonObject
                         else forceCloudflareDns(v as? JsonObject, dnsTag, options)
-                        put("dns", withLaneDnsModuleServers(baseDns, options))
+                        if (baseDns != null) put("dns", withLaneDnsModuleServers(baseDns, options))
+                        else put("dns", v)
                     }
                     "fakedns" -> if (!forSpeedtest) put(k, v)
                     "policy" -> if (!forSpeedtest) put("policy", withStatsPolicy(v as? JsonObject))
