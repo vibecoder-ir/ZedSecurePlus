@@ -1,0 +1,95 @@
+name: auto-update-cores
+
+on:
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-update-cores
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Look for newer cores
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'EOF'
+          import json, pathlib, re, subprocess
+
+          def api(path):
+              return json.loads(subprocess.check_output(["gh", "api", path]))
+
+          path = pathlib.Path("tools/cores.txt")
+          out, cache = [], {}
+          for line in path.read_text().splitlines():
+              parts = line.split()
+              if len(parts) != 3:
+                  out.append(line)
+                  continue
+              name, repo, tag = parts
+              new = tag
+              if repo == "CluvexStudio/ZedSecure-Cores":
+                  if repo not in cache:
+                      cache[repo] = api(f"repos/{repo}/releases?per_page=100")
+                  pat = re.compile(re.escape(name) + r"-r(\d+)$")
+                  found = []
+                  for r in cache[repo]:
+                      m = pat.match(r["tag_name"])
+                      if m and not r["draft"] and not r["prerelease"]:
+                          found.append((int(m.group(1)), r["tag_name"]))
+                  cur = pat.match(tag)
+                  if found and cur and max(found)[0] > int(cur.group(1)):
+                      new = max(found)[1]
+              else:
+                  new = api(f"repos/{repo}/releases/latest")["tag_name"]
+              if new != tag:
+                  print(f"{name}: {tag} -> {new}")
+                  line = line.replace(tag, new)
+              out.append(line)
+          path.write_text("\n".join(out) + "\n")
+          EOF
+          if git diff --quiet tools/cores.txt; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-java@v6
+        if: steps.check.outputs.changed == 'true'
+        with: { distribution: temurin, java-version: "21" }
+
+      - uses: gradle/actions/setup-gradle@v5
+        if: steps.check.outputs.changed == 'true'
+
+      - name: Build with the new cores
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          bash tools/get-cores.sh android
+          ./gradlew --no-configuration-cache :app:assembleDebug
+
+      - uses: actions/upload-artifact@v7
+        if: steps.check.outputs.changed == 'true'
+        with:
+          name: ZedSecure+-updated-arm64
+          path: app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+          retention-days: 14
+
+      - name: Commit the new versions
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: update engine cores" tools/cores.txt
+          git pull --rebase
+          git push
