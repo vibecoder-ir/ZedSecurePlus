@@ -1,0 +1,74 @@
+name: shirokhorshid-core
+
+# Experimental: build zedcore.aar with Shir o Khorshid's psiphon-tunnel-core
+# (GPL-3.0, https://github.com/shirokhorshid/psiphon-tunnel-core), then a debug APK.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feature/shirokhorshid-psiphon]
+
+permissions:
+  contents: read
+
+env:
+  SK_REPO: https://github.com/shirokhorshid/psiphon-tunnel-core.git
+  SK_REF: df55f0ac0eed3d6846501744b7f086a42fcadfaf
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Make room
+        run: sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "21" }
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.27.5" }
+
+      - name: Fetch core sources, then swap the Psiphon core
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/CluvexStudio/ZedSecure-Cores.git "$RUNNER_TEMP/cores"
+          cd "$RUNNER_TEMP/cores"
+          ./scripts/fetch.sh
+          rm -rf reference/psiphon-tunnel-core
+          git clone --filter=blob:none "$SK_REPO" reference/psiphon-tunnel-core
+          git -C reference/psiphon-tunnel-core checkout -q "$SK_REF"
+          head -5 reference/psiphon-tunnel-core/go.mod
+          grep -n "psiphon-tunnel-core" vendor/AndroidLibXrayLite/go.mod
+
+      - name: NDK and gomobile
+        run: |
+          set -e
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          echo "$HOME/go/bin" >> "$GITHUB_PATH"
+
+      - name: Build zedcore.aar (arm64)
+        env:
+          TARGETS: android/arm64
+          GOFLAGS: -mod=mod
+        run: cd "$RUNNER_TEMP/cores" && ./scripts/build-zedcore.sh
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK with the new core
+        run: |
+          set -e
+          bash tools/get-cores.sh android
+          cp "$RUNNER_TEMP/cores/out/zedcore.aar" app/libs/zedcore.aar
+          ./gradlew --no-configuration-cache :app:assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zedsecureplus-shirokhorshid-debug
+          path: app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+          if-no-files-found: error
